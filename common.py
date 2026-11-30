@@ -86,6 +86,20 @@ class T5DocIDEditHyperParams:
     mom2_dtype: str = "float32"
     mom2_update_weight: float = 100
     covariance_cache_dir: str = "cache/covariance"
+    # Baseline fix: the update and the statistics collector read these two
+    # names, but upstream never declared them (AttributeError at stage 3).
+    covariance_data_file: Optional[str] = None
+    stats_batch_size: int = 64
+    # Ridge on C0, relative to its mean diagonal. Upstream's update added
+    # `mom2_eps * I` to C but never declared the field. T5's FFN uses ReLU,
+    # so some key dimensions are exactly zero in every sample and C0 is
+    # singular without it. Keys are zero there too, so the ridge only makes
+    # the solve well-posed; it does not move the update on live dimensions.
+    mom2_eps: float = 1e-4
+
+    # Targets per z-vector optimization batch. Rows are optimized
+    # independently, so chunking only bounds memory; it does not change z.
+    z_batch_size: int = 64
 
     # DocID-specific parameters
     pseudo_num: int = 10
@@ -887,6 +901,52 @@ class T5DocIDDOME:
             target_layer: int,
             position: int
     ) -> Tuple[List[Optional[torch.Tensor]], List[int]]:
+        """Compute z-vectors for one position group, `z_batch_size` at a time.
+
+        Upstream optimized a whole position group as one batch. At realistic
+        scale (1,000 docs x 11 requests, docs up to 512 tokens) the batched
+        encoder pass alone exceeds GPU memory. Every row has its own delta,
+        its own Adam state and its own loss term, so splitting the group into
+        chunks yields the same z-vectors; it only bounds memory.
+
+        Targets are chunked in order of input length and the results put back
+        in the caller's order. Groups interleave ~10-token pseudo-queries with
+        512-token documents, so length-blind chunks pad every row to 512 and
+        make each of up to v_num_grad_steps steps pay full-document
+        cross-attention. Rows being independent, the order is free; this is
+        purely a speed change.
+
+        Returns:
+            (z-vectors aligned with `targets`, indices with no valid z-vector)
+        """
+        chunk_size: int = max(1, int(self.hparams.z_batch_size))
+        order: List[int] = sorted(range(len(targets)), key=lambda i: len(targets[i]["query"]))
+        all_z: List[Optional[torch.Tensor]] = [None] * len(targets)
+        start: int
+        for start in range(0, len(order), chunk_size):
+            idx: List[int] = order[start:start + chunk_size]
+            chunk_z: List[Optional[torch.Tensor]]
+            _failed: List[int]
+            chunk_z, _failed = self._compute_z_vectors_chunk(
+                mt=mt,
+                targets=[targets[i] for i in idx],
+                target_layer=target_layer,
+                position=position,
+            )
+            j: int
+            z: Optional[torch.Tensor]
+            for j, z in zip(idx, chunk_z):
+                all_z[j] = z
+        failed: List[int] = [i for i, z in enumerate(all_z) if z is None]
+        return all_z, failed
+
+    def _compute_z_vectors_chunk(
+            self,
+            mt: ModelAndTokenizer,
+            targets: List[Dict],
+            target_layer: int,
+            position: int
+    ) -> Tuple[List[Optional[torch.Tensor]], List[int]]:
         """
         Batch compute z-vectors for targets at the same position.
 
@@ -955,17 +1015,14 @@ class T5DocIDDOME:
             cached_encoder_states = encoder_outputs.last_hidden_state.detach()
         print(f"[TIMER] Smart caching: {time.time() - base_cache_start:.4f}s")
 
-        # Build decoder prefix cache
-        prefix_past = None
-        if cached_encoder_states is not None:
-            from transformers.modeling_outputs import BaseModelOutput
-            enc_out = BaseModelOutput(last_hidden_state=cached_encoder_states)
-            prefix_past = self._build_decoder_past_prefix(
-                model=model,
-                encoder_outputs=enc_out,
-                attention_mask=enc["attention_mask"],
-                decoder_input_ids=dec[:, :-1],
-            )
+        # Compatibility fix (transformers >= 5): upstream built a decoder
+        # prefix cache once and fed it to every optimization step. Cache
+        # objects are now mutable, so each forward() appended graph-attached
+        # keys/values to it and the next backward() hit a freed graph
+        # (cropping does not help: the cropped slice is still a view of the
+        # step's graph). The decoder input is only position+1 <= 4 tokens, so
+        # every step now runs it in full without a cache. Causal attention
+        # makes this the same computation the cache was shortcutting.
 
         # ============================================================
         # Phase 5: Training Loop with Annealed Labels
@@ -1031,9 +1088,8 @@ class T5DocIDDOME:
                     encoder_outputs=encoder_outputs,
                     input_ids=None if encoder_outputs is not None else enc["input_ids"],
                     attention_mask=enc["attention_mask"],
-                    decoder_input_ids=dec[:, -1:],
-                    use_cache=True,
-                    past_key_values=prefix_past,
+                    decoder_input_ids=dec,
+                    use_cache=False,
                     output_hidden_states=False,
                     output_attentions=False,
                 )
@@ -1119,7 +1175,8 @@ class T5DocIDDOME:
                 active_indices = new_active_indices
                 validation_time += time.time() - validation_start_time
 
-        print(f"[TIMER] Training loop total: {time.time() - training_start:.4f}s")
+        print(f"[TIMER] Training loop total: {time.time() - training_start:.4f}s "
+              f"({step + 1} steps, batch {batch_size}, {len(active_indices)} still active)")
         print(f"[TIMER]   - Forward passes: {forward_time:.4f}s")
         print(f"[TIMER]   - Backward passes: {backward_time:.4f}s")
         print(f"[TIMER]   - Validation: {validation_time:.4f}s")
@@ -1655,7 +1712,9 @@ class T5DocIDDOME:
         print(f"{'=' * 60}")
 
         device = model.device
-        dtype = torch.float32 if precision == "fp32" else torch.float16
+        # Baseline fix: the default mom2_dtype is "float32", which the old
+        # `== "fp32"` test missed, silently accumulating K0 K0^T in fp16.
+        dtype: torch.dtype = torch.float16 if precision in ("fp16", "float16") else torch.float32
 
         # Sample data if needed
         if sample_size is not None and sample_size < len(docid_data):
@@ -1667,7 +1726,9 @@ class T5DocIDDOME:
             print(f"Using all {len(sampled_data)} examples")
 
         # Initialize statistics collector
-        combined_stat = CombinedStat(model.config.d_model)
+        # Baseline fix: keys live in d_ff (inputs to `wo`), so K0 K0^T is
+        # [d_ff, d_ff]. Upstream sized this to d_model.
+        combined_stat: Any = CombinedStat(model.config.d_ff)
         total_tokens_processed = 0
 
         # Process in batches
@@ -1773,8 +1834,8 @@ class T5DocIDDOME:
                     with nethook.TraceDict(
                             module=model,
                             layers=[layer_name],
-                            retain_input=False,
-                            retain_output=True,
+                            retain_input=True,
+                            retain_output=False,
                     ) as traces:
                         _ = model(
                             input_ids=encoder_inputs["input_ids"],
@@ -1782,8 +1843,9 @@ class T5DocIDDOME:
                             decoder_input_ids=decoder_input,
                         )
 
-                    # Extract activation from target layer
-                    layer_output = traces[layer_name].output
+                    # Baseline fix: K0 are the *inputs* to `wo` (Eq. 8 keys),
+                    # not the module's output as upstream recorded.
+                    layer_output: Any = traces[layer_name].input
 
                     if isinstance(layer_output, (tuple, list)):
                         activation = layer_output[0][:, -1, :].squeeze()
@@ -1806,91 +1868,92 @@ class T5DocIDDOME:
             key_vectors: List[torch.Tensor],
     ) -> Dict[str, torch.Tensor]:
         """
-        Compute weight updates using DOME algorithm.
+        Compute DOME's constrained closed-form update (paper Eq. 8) for one layer.
 
-        The core DOME equation:
-            W_new = W_old + λ * (Z - W_old @ K^T) @ K @ C^(-1)
+            Delta = (V1 - W K1) K1^T (K1 K1^T + lam C0)^-1
 
-        Where:
-            - Z: Desired output representations (z-vectors)
-            - K: Key vectors from intermediate layer
-            - C: Covariance matrix of key vectors
-            - λ: Update coefficient (mom2_update_weight)
+        W is the FFN output projection `wo` ([d_model, d_ff]). K1 holds the
+        edit keys, the inputs to `wo` (post-activation, d_ff). V1 holds the
+        z-vectors, the desired outputs of `wo` (paper Eq. 5-6: v = m + delta).
+        C0 = E[k k^T] over the preserved corpus, scaled by lam =
+        mom2_update_weight, stands in for K0 K0^T (the MEMIT convention, and
+        the same lam MOSE uses, so the two methods differ only in the update).
+
+        Baseline fix (2026-10-28). The released code updated both `wi` and
+        `wo` from d_model keys and a d_model covariance. That is shape-invalid
+        for every T5 (d_model != d_ff) and contradicts Eq. 8, which edits W_out
+        only. It also read `hparams.covariance_data_file` and
+        `hparams.mom2_eps`, neither of which existed. See
+        notes/dome-baseline-fix.md.
 
         Args:
             mt: Model and tokenizer
             layer_idx: Target layer index
-            z_vectors: List of desired output vectors
-            key_vectors: List of corresponding key vectors
+            z_vectors: Desired outputs of `wo`, d_model each
+            key_vectors: Inputs to `wo`, d_ff each
 
         Returns:
-            Dictionary of weight updates for this layer
+            {wo weight name: additive update Delta}
         """
-        model = mt.model
-        device = model.device
+        model: Any = mt.model
+        device: Any = model.device
+        wo_module: str = self.hparams.decoder_module_tmp.format(layer_idx)
+        wo_name: str = f"{wo_module}.weight"
 
-        # Get layer modules
-        layer_name = f"decoder.block.{layer_idx}.layer.2.DenseReluDense"
-        wi_name = f"{layer_name}.wi.weight"
-        wo_name = f"{layer_name}.wo.weight"
+        if not self.hparams.covariance_data_file:
+            raise ValueError(
+                "[DOME] covariance_data_file is not set; Eq. 8 needs the "
+                "preserved corpus that defines K0 (pass --cov_data_file)"
+            )
+
+        W_param: torch.Tensor = nethook.get_parameter(model, wo_name)
+        W: torch.Tensor = W_param.detach().to(device=device, dtype=torch.float32)
+        K1: torch.Tensor = torch.stack(
+            [k.flatten() for k in key_vectors], dim=1
+        ).to(device=device, dtype=torch.float32)  # [d_ff, n]
+        V1: torch.Tensor = torch.stack(
+            [z.flatten() for z in z_vectors], dim=1
+        ).to(device=device, dtype=torch.float32)  # [d_model, n]
 
         print(f"\n{'=' * 60}")
-        print(f"Computing weight update for layer {layer_idx}")
+        print(f"[DOME] Eq. 8 update for {wo_name}")
         print(f"{'=' * 60}")
+        print(f"[DOME] W {tuple(W.shape)}  K1 {tuple(K1.shape)}  V1 {tuple(V1.shape)}")
 
-        # Stack vectors into matrices
-        Z = torch.stack(z_vectors).to(device)  # [N, d_model]
-        K = torch.stack(key_vectors).to(device)  # [N, d_model]
+        if W.shape[1] != K1.shape[0] or W.shape[0] != V1.shape[0]:
+            raise RuntimeError(
+                f"[DOME] keys {tuple(K1.shape)} / values {tuple(V1.shape)} do not "
+                f"fit {wo_name} {tuple(W.shape)}"
+            )
 
-        print(f"Z matrix shape: {Z.shape}")
-        print(f"K matrix shape: {K.shape}")
+        C0: torch.Tensor = self._compute_covariance_data(
+            mt, wo_module, self.hparams.covariance_data_file
+        ).to(device=device, dtype=torch.float32)
+        if tuple(C0.shape) != (W.shape[1], W.shape[1]):
+            raise RuntimeError(
+                f"[DOME] covariance {tuple(C0.shape)} is not in key space "
+                f"[{W.shape[1]}, {W.shape[1]}]"
+            )
 
-        # Load covariance matrix
-        cov_data_file = self.hparams.covariance_data_file
-        C = self._compute_covariance_data(mt, layer_name, cov_data_file)
-        C = C.to(device)
+        lam: float = float(self.hparams.mom2_update_weight)
+        residual: torch.Tensor = V1 - W @ K1  # [d_model, n]
+        ridge: float = float(self.hparams.mom2_eps) * float(torch.diagonal(C0).mean().item())
+        C0_reg: torch.Tensor = C0 + ridge * torch.eye(C0.shape[0], device=device, dtype=C0.dtype)
+        A: torch.Tensor = K1 @ K1.T + lam * C0_reg  # [d_ff, d_ff], symmetric PD
+        dead: int = int((torch.diagonal(C0) == 0).sum().item())
+        print(f"[DOME] C0 ridge {ridge:.3g} (mom2_eps {self.hparams.mom2_eps} x mean diag); "
+              f"{dead} key dims never active in C0")
+        # Delta = residual K1^T A^-1  <=>  Delta^T = A^-1 K1 residual^T (A = A^T)
+        delta: torch.Tensor = torch.linalg.solve(A, K1 @ residual.T).T  # [d_model, d_ff]
 
-        print(f"Covariance matrix shape: {C.shape}")
-
-        # Add regularization to covariance matrix
-        C_reg = C + self.hparams.mom2_eps * torch.eye(
-            C.shape[0], device=device
-        )
-
-        # Compute C^(-1) using Cholesky decomposition for stability
-        try:
-            L = torch.linalg.cholesky(C_reg)
-            C_inv = torch.cholesky_inverse(L)
-        except RuntimeError:
-            print("Warning: Cholesky decomposition failed, using pseudo-inverse")
-            C_inv = torch.pinverse(C_reg)
-
-        # Get current weights
-        wi_weight = nethook.get_parameter(model, wi_name)
-        wo_weight = nethook.get_parameter(model, wo_name)
-
-        # Compute weight updates
-        # For input projection: ΔW_i = λ * (Z - W_i @ K^T) @ K @ C^(-1)
-        K_C_inv = K @ C_inv  # [N, d_model]
-
-        residual = Z - (wi_weight @ K.T).T  # [N, d_model]
-        delta_wi = self.hparams.mom2_update_weight * (
-                residual.T @ K_C_inv
-        )  # [d_model, d_model]
-
-        # For output projection: similar computation
-        delta_wo = self.hparams.mom2_update_weight * (
-                (Z - (wo_weight @ K.T).T).T @ K_C_inv
-        )  # [d_model, d_model]
-
-        print(f"ΔW_i norm: {torch.norm(delta_wi).item():.6f}")
-        print(f"ΔW_o norm: {torch.norm(delta_wo).item():.6f}")
+        before: float = torch.linalg.matrix_norm(residual).item()
+        after: float = torch.linalg.matrix_norm(V1 - (W + delta) @ K1).item()
+        print(f"[DOME] lam {lam:.4g}  ||Delta|| {torch.linalg.matrix_norm(delta).item():.4g}"
+              f"  ||W|| {torch.linalg.matrix_norm(W).item():.4g}")
+        print(f"[DOME] edit residual {before:.4f} -> {after:.4f}")
         print(f"{'=' * 60}\n")
 
-        return {
-            wi_name: delta_wi,
-            wo_name: delta_wo,
-        }
+        return {wo_name: delta.to(W_param.dtype)}
 
     # ============================================================
     # MODEL EDITING AND APPLICATION
@@ -2041,7 +2104,10 @@ class T5DocIDDOME:
         """
         model = mt.model
         tokenizer = mt.tokenizer
-        layer_name = f"decoder.block.{layer_idx}.layer.2.DenseReluDense"
+        # Baseline fix: Eq. 8 keys are k = sigma(W_in x), the inputs to `wo`
+        # (d_ff). Upstream traced the whole DenseReluDense block, whose input
+        # is the d_model hidden state, not the key of any single linear map.
+        layer_name: str = self.hparams.decoder_module_tmp.format(layer_idx)
 
         key_vectors = []
 
@@ -2087,7 +2153,7 @@ class T5DocIDDOME:
                 else:
                     key_vec = layer_input[:, -1, :].squeeze()
 
-                key_vectors.append(key_vec.cpu())
+                key_vectors.append(key_vec.detach().float().cpu())
 
         return key_vectors
 
@@ -2455,7 +2521,8 @@ def initialize_hyperparameters(args):
     hparams = T5DocIDEditHyperParams(
         layers=args.layers,
         pseudo_num=args.pseudo_num,
-        covariance_cache_dir=args.covariance_cache_dir
+        covariance_cache_dir=args.covariance_cache_dir,
+        covariance_data_file=args.cov_data_file,
     )
 
     print(f"Editing layers: {hparams.layers}")
@@ -2561,6 +2628,40 @@ def load_edit_requests(file_path: str) -> List[Dict]:
     print(f"{'=' * 70}\n")
 
     return edit_requests
+
+
+def expand_requests_to_targets(requests: List[Dict]) -> List[Dict]:
+    """Expand query->docID requests into one edit target per docID position.
+
+    Baseline fix: `_group_targets_by_position` and the z-vector code read
+    `position`, `target_docid` and `full_target_docids` from every target, but
+    `load_edit_requests` yields `{query, target_docids, case_id}` and nothing
+    in the pipeline bridged the two (upstream delegated it to the missing
+    `apply_docid_edit`), so stage 3 raised KeyError for DOME and MOSE alike.
+    Position p edits the token `target_docids[p]`, teacher-forced on
+    `target_docids[:p]`. The EOS after the last token needs no edit: the
+    docID trie leaves it as the only legal continuation.
+
+    Args:
+        requests: Output of `load_edit_requests` (or the same shape)
+
+    Returns:
+        One target dict per (request, position).
+    """
+    targets: List[Dict] = []
+    request: Dict
+    for request in requests:
+        docids: List[str] = [str(d) for d in request["target_docids"]]
+        position: int
+        for position in range(len(docids)):
+            targets.append({
+                "query": request["query"],
+                "case_id": request.get("case_id"),
+                "position": position,
+                "target_docid": docids[position],
+                "full_target_docids": docids,
+            })
+    return targets
 
 
 def prepare_test_requests(
@@ -2770,7 +2871,8 @@ def run(
     print(f"{'=' * 70}\n")
 
     editor: Any = editor_cls(hparams)
-    edited_model: ModelAndTokenizer = apply_edit(editor, mt, test_requests, args)
+    edit_targets: List[Dict] = expand_requests_to_targets(test_requests)
+    edited_model: ModelAndTokenizer = apply_edit(editor, mt, edit_targets, args)
 
     elapsed_time: float = time.time() - start_time
 

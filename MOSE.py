@@ -14,15 +14,47 @@ Read this file top to bottom to read the contribution. Nothing here is DOME.
 
 import os
 import re
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 
 from util import nethook
 from dsets import KnownsDataset
 
 from common import ModelAndTokenizer, T5DocIDDOME, run
+
+
+@dataclass
+class MOSEPaperSpec:
+    """Settings for MOSE as its paper and official code run it.
+
+    Eq. 24 defaults are `../MOSE/hparams/MOSE/llama3-8b.yaml`: 25 steps at
+    lr 0.1, weight decay 0.5, clamp 0.75 x ||h||. Layer selection (anchor plus
+    one neighbour each side) is Section 5.2's text; the shipped yaml instead
+    sets `auto_layer_selection: false` with five fixed layers, which is what
+    `select_layers=False` + `fixed_layers` reproduces. Kept here rather than on the shared
+    `T5DocIDEditHyperParams` because nothing outside MOSE reads them.
+
+    Attributes:
+        select_layers: Eq. 22 selection per position; False uses fixed_layers
+        fixed_layers: Layers to edit when not selecting, in edit order
+        candidate_layers: Layers Eq. 22 may pick from; None = all decoder blocks
+        n_neighbours: Neighbours on each side of the anchor (paper: 1)
+        n_probe: Edit targets per position used to score layers
+        v_num_grad_steps, v_lr, v_weight_decay, clamp_norm_factor: Eq. 24
+    """
+    select_layers: bool = True
+    fixed_layers: List[int] = field(default_factory=list)
+    candidate_layers: Optional[List[int]] = None
+    n_neighbours: int = 1
+    n_probe: int = 64
+    v_num_grad_steps: int = 25
+    v_lr: float = 0.1
+    v_weight_decay: float = 0.5
+    clamp_norm_factor: float = 0.75
 
 
 class T5DocIDMOSE(T5DocIDDOME):
@@ -274,8 +306,14 @@ class T5DocIDMOSE(T5DocIDDOME):
     ) -> torch.Tensor:
         """Load or compute the key-space second moment for one layer.
 
-        Cached through the existing `CovarianceManager`. The cache key carries
-        the `wo` module name, so MOSE statistics never collide with DOME's.
+        Cached through the existing `CovarianceManager`. DOME's fixed path now
+        builds the same key for the `wo` module and stores the same statistic
+        (normalized uncentered second moment of `wo` inputs at docID
+        positions), so the two share cache files by design.
+
+        The statistic describes whatever model is loaded when it is computed.
+        Callers that edit must compute it for every layer they may touch
+        BEFORE the first edit (see `precompute_mose_covariances`).
         """
         module_name: str = self._mose_module_name(layer_idx)
 
@@ -561,6 +599,363 @@ class T5DocIDMOSE(T5DocIDDOME):
         print(f"{'=' * 70}\n")
 
         return mt
+
+    # ============================================================
+    # MOSE AS SPECIFIED: RESIDUAL GENERATION AND LAYER SELECTION
+    # ============================================================
+    #
+    # Everything above takes DOME's z-vectors (stage 2) and puts each docID
+    # position on one fixed layer. The MOSE paper and its official code do
+    # neither. They:
+    #
+    #   * optimize the target in the RESIDUAL STREAM at the output of the last
+    #     edited block, with 25 Adam steps at lr 0.1, weight decay
+    #     0.5 * ||delta|| / ||h||^2 and a clamp ||delta|| <= 0.75 * ||h||
+    #     (Appendix A, Eq. 24; `compute_z` with the llama3-8b.yaml values);
+    #   * pick an anchor layer per batch of edits by Eq. 22 and edit the anchor
+    #     plus its two neighbours (Section 5.2);
+    #   * spread the residual over those layers, layer i of L taking
+    #     (z - h_now) / (L - i), re-measured after each earlier layer is
+    #     written (`mose_main.py:144`).
+    #
+    # The methods below implement exactly that on top of the existing
+    # rotation solver, so stage 3 (`_compute_mose_rotation`) is unchanged.
+
+    def _mose_block_name(self, layer_idx: int) -> str:
+        """The decoder block whose output is the residual stream at layer_idx."""
+        return f"decoder.block.{layer_idx}"
+
+    def _trace_mose_batch(
+            self,
+            mt: ModelAndTokenizer,
+            targets: List[Dict],
+            position: int,
+            key_layer: int,
+            hidden_layer: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Keys at `key_layer` and residual stream at `hidden_layer`, batched.
+
+        One forward per chunk of `z_batch_size` targets, chunked in order of
+        query length as `_compute_z_vectors_batch` does. Same values as
+        `_extract_mose_key_vectors_batch`, which runs one forward per target;
+        at 36,000 targets per round and three layers per position that loop
+        dominates the edit time.
+
+        Returns:
+            (K [d_ff, n], H [d_model, n]) in float32 on the model device, in
+            the caller's order.
+        """
+        model: Any = mt.model
+        wo_name: str = self._mose_module_name(key_layer)
+        block_name: str = self._mose_block_name(hidden_layer)
+        n: int = len(targets)
+        K: torch.Tensor = torch.zeros(model.config.d_ff, n, device=model.device)
+        H: torch.Tensor = torch.zeros(model.config.d_model, n, device=model.device)
+        chunk: int = max(1, int(self.hparams.z_batch_size))
+        order: List[int] = sorted(range(n), key=lambda i: len(targets[i]["query"]))
+
+        start: int
+        for start in range(0, n, chunk):
+            idx: List[int] = order[start:start + chunk]
+            sub: List[Dict] = [targets[i] for i in idx]
+            enc: Any = self._prepare_batch_encoder_inputs(mt, sub)
+            dec: torch.Tensor = self._prepare_batch_decoder_inputs(mt, sub, position)
+            traces: Any
+            with torch.no_grad(), nethook.TraceDict(
+                    module=model, layers=[wo_name, block_name],
+                    retain_input=True, retain_output=True,
+            ) as traces:
+                _out: Any = model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"],
+                                  decoder_input_ids=dec, use_cache=False)
+            k_in: Any = traces[wo_name].input
+            k_in = k_in[0] if isinstance(k_in, (tuple, list)) else k_in
+            h_out: Any = traces[block_name].output
+            h_out = h_out[0] if isinstance(h_out, (tuple, list)) else h_out
+            pos_idx: torch.Tensor = torch.tensor(idx, device=model.device)
+            K[:, pos_idx] = k_in[:, -1, :].float().T
+            H[:, pos_idx] = h_out[:, -1, :].float().T
+        return K, H
+
+    def _compute_mose_residual_targets(
+            self,
+            mt: ModelAndTokenizer,
+            targets: List[Dict],
+            position: int,
+            z_layer: int,
+            spec: "MOSEPaperSpec",
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, float]]:
+        """MOSE's target generation (Eq. 24, `compute_z`) for one position.
+
+        For each target, optimize delta added to the residual stream at the
+        output of block `z_layer`, at the last decoder token, so the model
+        predicts the target docID token at this position:
+
+            loss = -log p(target) + wd * ||delta|| / ||h||^2
+            after each step: ||delta|| <= clamp * ||h||
+
+        Each row stops on its own, as `compute_z` does per request: once its
+        loss (NLL + weight decay) is below 5e-2, or at the last step, its delta
+        is frozen and no further update reaches it. As in `compute_z` the last
+        step only measures, so at most v_num_grad_steps - 1 updates are made.
+        With rows frozen individually, chunking does not change any z.
+
+        Deviations, stated: (a) Eq. 24's KL term keeps "{subject} is a"
+        prompts stable; a docID prefix has no such prompt, so it is dropped
+        (kl_factor = 0). (b) Eq. 23-24 average over N random context prefixes
+        x_j; here each target is one query (DOME already supplies several
+        pseudo-queries per doc), so N = 1.
+
+        Returns:
+            (Z [d_model, n] targets, H [d_model, n] residual before the edit,
+             summary stats) on the model device.
+        """
+        model: Any = mt.model
+        device: Any = model.device
+        block_name: str = self._mose_block_name(z_layer)
+        n: int = len(targets)
+        Z: torch.Tensor = torch.zeros(model.config.d_model, n, device=device)
+        H: torch.Tensor = torch.zeros(model.config.d_model, n, device=device)
+        final_p: torch.Tensor = torch.zeros(n, device=device)
+        chunk: int = max(1, int(self.hparams.z_batch_size))
+        order: List[int] = sorted(range(n), key=lambda i: len(targets[i]["query"]))
+
+        from transformers.modeling_outputs import BaseModelOutput
+
+        start: int
+        for start in range(0, n, chunk):
+            idx: List[int] = order[start:start + chunk]
+            sub: List[Dict] = [targets[i] for i in idx]
+            b: int = len(sub)
+            enc: Any = self._prepare_batch_encoder_inputs(mt, sub)
+            dec: torch.Tensor = self._prepare_batch_decoder_inputs(mt, sub, position)
+            tgt: torch.Tensor = self._get_batch_target_token_ids(mt, sub)
+            with torch.no_grad():
+                enc_states: torch.Tensor = model.encoder(
+                    input_ids=enc["input_ids"], attention_mask=enc["attention_mask"]).last_hidden_state
+
+            delta: torch.Tensor = torch.zeros(b, model.config.d_model, device=device, requires_grad=True)
+            opt: torch.optim.Optimizer = torch.optim.Adam([delta], lr=spec.v_lr)
+            h_init: List[Optional[torch.Tensor]] = [None]
+
+            def add_delta(cur_out: Any, cur_layer: str) -> Any:
+                if cur_layer != block_name:
+                    return cur_out
+                hidden: torch.Tensor = cur_out[0] if isinstance(cur_out, (tuple, list)) else cur_out
+                if h_init[0] is None:
+                    h_init[0] = hidden[:, -1, :].detach().clone()
+                new_hidden: torch.Tensor = hidden.clone()
+                new_hidden[:, -1, :] = h_init[0] + delta
+                if isinstance(cur_out, (tuple, list)):
+                    return type(cur_out)([new_hidden] + list(cur_out[1:]))
+                return new_hidden
+
+            done: torch.Tensor = torch.zeros(b, dtype=torch.bool, device=device)
+            p_done: torch.Tensor = torch.zeros(b, device=device)
+            step: int
+            for step in range(spec.v_num_grad_steps):
+                with nethook.TraceDict(module=model, layers=[block_name], edit_output=add_delta):
+                    logits: torch.Tensor = model(
+                        encoder_outputs=BaseModelOutput(last_hidden_state=enc_states),
+                        attention_mask=enc["attention_mask"], decoder_input_ids=dec, use_cache=False,
+                    ).logits[:, -1, :]
+                nll: torch.Tensor = -F.log_softmax(logits.float(), dim=-1).gather(1, tgt.view(-1, 1)).squeeze(1)
+                h_norm: torch.Tensor = h_init[0].float().norm(dim=1)
+                wd: torch.Tensor = spec.v_weight_decay * delta.norm(dim=1) / h_norm ** 2
+                loss_row: torch.Tensor = nll + wd
+                newly: torch.Tensor = ~done & ((loss_row < 5e-2) | (step == spec.v_num_grad_steps - 1))
+                p_done[newly] = torch.exp(-nll.detach()[newly])
+                done = done | newly
+                if bool(done.all()):
+                    break
+                frozen: torch.Tensor = delta.detach().clone()
+                opt.zero_grad()
+                loss_row[~done].sum().backward()
+                opt.step()
+                with torch.no_grad():
+                    delta[done] = frozen[done]
+                    max_norm: torch.Tensor = spec.clamp_norm_factor * h_norm
+                    d_norm: torch.Tensor = delta.norm(dim=1)
+                    scale: torch.Tensor = torch.where(d_norm > max_norm, max_norm / d_norm.clamp_min(1e-12),
+                                                      torch.ones_like(d_norm))
+                    delta.mul_(scale.unsqueeze(1))
+
+            pos_idx: torch.Tensor = torch.tensor(idx, device=device)
+            Z[:, pos_idx] = (h_init[0].float() + delta.detach()).T
+            H[:, pos_idx] = h_init[0].float().T
+            final_p[pos_idx] = p_done
+
+        ratio: torch.Tensor = (Z - H).norm(dim=0) / H.norm(dim=0).clamp_min(1e-12)
+        stats: Dict[str, float] = {
+            "z_layer": float(z_layer),
+            "mean_delta_over_h": ratio.mean().item(),
+            "mean_p_target_at_z": final_p.mean().item(),
+            "frac_p_target_over_half": (final_p > 0.5).float().mean().item(),
+        }
+        return Z, H, stats
+
+    def _select_mose_layers(
+            self,
+            mt: ModelAndTokenizer,
+            targets: List[Dict],
+            position: int,
+            spec: "MOSEPaperSpec",
+    ) -> Tuple[List[int], Dict[str, float]]:
+        """MOSE layer selection (Section 5.2, Eq. 22) for one position group.
+
+            l* = argmin_l || (V_E^l - W0^l K_E^l) / (||W0^l||_2 * sigma(x W_fc^l)) ||_F
+
+        then edit {l* - 1, l*, l* + 1}. Two readings are forced, both stated:
+
+          * V_E^l carries a layer superscript, so the target is generated at
+            each candidate layer. V - W0 K at the `wo` output of block l is then
+            z^l - h^l, because `wo`'s output is added straight into the residual
+            stream of that block. (The official `_select_layers` instead reuses
+            one target from the last candidate layer for every candidate.)
+          * The numerator is d_model x n, sigma(x W_fc) = the `wo` key is
+            d_ff x n, so the elementwise division in Eq. 22 is undefined. Eq. 21
+            measures activation strength as ||sigma(x W_fc)||_2, so each column
+            is divided by ||W0||_2 * ||k_j||_2. (The official code multiplies
+            elementwise, which only runs when d_model == d_ff.)
+
+        Scored on an evenly spaced probe of `n_probe` targets from the group,
+        which are edit targets only; no test query is involved.
+        """
+        model: Any = mt.model
+        candidates: List[int] = spec.candidate_layers or list(range(model.config.num_decoder_layers))
+        step: int = max(1, len(targets) // max(1, spec.n_probe))
+        probe: List[Dict] = targets[::step][:spec.n_probe]
+        scores: Dict[str, float] = {}
+
+        layer: int
+        for layer in candidates:
+            Z: torch.Tensor
+            H: torch.Tensor
+            _st: Dict[str, float]
+            Z, H, _st = self._compute_mose_residual_targets(mt, probe, position, layer, spec)
+            K: torch.Tensor
+            _h: torch.Tensor
+            K, _h = self._trace_mose_batch(mt, probe, position, key_layer=layer, hidden_layer=layer)
+            W0: torch.Tensor = nethook.get_parameter(
+                model, f"{self._mose_module_name(layer)}.weight").detach().float()
+            spec_norm: torch.Tensor = torch.linalg.matrix_norm(W0, ord=2)
+            denom: torch.Tensor = spec_norm * K.norm(dim=0).clamp_min(1e-12)
+            scores[str(layer)] = torch.linalg.matrix_norm((Z - H) / denom.unsqueeze(0)).item()
+
+        anchor: int = int(min(scores, key=lambda k: scores[k]))
+        chosen: List[int] = [l for l in range(anchor - spec.n_neighbours, anchor + spec.n_neighbours + 1)
+                             if l in candidates]
+        print(f"[MOSE-paper] position {position}: Eq. 22 scores "
+              + " ".join(f"{k}:{v:.4g}" for k, v in scores.items())
+              + f" -> anchor {anchor}, layers {chosen}")
+        return chosen, scores
+
+    def precompute_mose_covariances(
+            self,
+            mt: ModelAndTokenizer,
+            layers: List[int],
+            cov_data_file: str,
+    ) -> None:
+        """Compute C for every layer an edit may touch, on the current model.
+
+        K0 is the preserved corpus as the UNEDITED model represents it
+        (Section 5.1). `_get_mose_covariance` computes C lazily from whatever
+        model is loaded and caches it for good, so a layer first reached
+        mid-edit would get C from a partly rotated model. Call this once,
+        before any edit, with every candidate and fixed layer.
+        """
+        layer: int
+        for layer in sorted(set(layers)):
+            self._get_mose_covariance(mt=mt, layer_idx=layer, cov_data_file=cov_data_file)
+
+    def apply_mose_paper_edit(
+            self,
+            mt: ModelAndTokenizer,
+            edit_targets: List[Dict],
+            cov_data_file: str,
+            spec: "MOSEPaperSpec",
+    ) -> List[Dict[str, Any]]:
+        """MOSE as its paper specifies it, for one batch of edits.
+
+        Per docID position (positions are separate prediction steps, so each
+        is its own batch of edits, as DOME groups them):
+
+          1. layers = Eq. 22 selection, or `spec.fixed_layers`;
+          2. Z = residual-stream targets at the last of those layers (Eq. 24);
+          3. for layer i of L, in order: re-measure keys K and the current
+             residual H at the last layer, set V = W0 K + (Z - H) / (L - i),
+             solve the rotation with the unchanged `_compute_mose_rotation`,
+             write it, so the next layer sees the rotated model.
+
+        Batch-sequential editing (several batches, one after another) is the
+        caller's loop: call this once per batch on the already edited model.
+
+        Returns:
+            One info dict per position: layers, Eq. 22 scores, target stats,
+            residual norms before and after each layer's rotation.
+        """
+        model: Any = mt.model
+        info: List[Dict[str, Any]] = []
+        groups: Dict[int, List[Dict]] = self._group_targets_by_position(edit_targets)
+
+        position: int
+        targets: List[Dict]
+        for position, targets in sorted(groups.items()):
+            layers: List[int]
+            scores: Dict[str, float] = {}
+            if spec.select_layers:
+                layers, scores = self._select_mose_layers(mt, targets, position, spec)
+            else:
+                layers = list(spec.fixed_layers)
+            z_layer: int = layers[-1]
+            Z: torch.Tensor
+            _H0: torch.Tensor
+            z_stats: Dict[str, float]
+            Z, _H0, z_stats = self._compute_mose_residual_targets(mt, targets, position, z_layer, spec)
+            entry: Dict[str, Any] = {"position": position, "n_targets": len(targets), "layers": layers,
+                                     "eq22_scores": scores, "z": z_stats, "per_layer": []}
+
+            i: int
+            layer: int
+            for i, layer in enumerate(layers):
+                K: torch.Tensor
+                H: torch.Tensor
+                K, H = self._trace_mose_batch(mt, targets, position, key_layer=layer, hidden_layer=z_layer)
+                wname: str = f"{self._mose_module_name(layer)}.weight"
+                param: torch.Tensor = nethook.get_parameter(model, wname)
+                W0: torch.Tensor = param.detach().float().clone()
+                resid: torch.Tensor = (Z - H) / (len(layers) - i)
+                V: torch.Tensor = W0 @ K + resid
+                # Rotation keeps ||W k|| fixed, so a target W k + resid is only reachable
+                # by R if ||W k + resid|| = ||W k||. Ratio far from 1 = unreachable for that key.
+                len_ratio: torch.Tensor = V.norm(dim=0) / (W0 @ K).norm(dim=0).clamp_min(1e-12)
+                cov: torch.Tensor = self._get_mose_covariance(mt=mt, layer_idx=layer, cov_data_file=cov_data_file)
+                new_w: Dict[str, torch.Tensor] = self._compute_mose_rotation(
+                    mt=mt, layer_idx=layer, z_vectors=list(V.T), key_vectors=list(K.T), cov=cov)
+                W1: torch.Tensor = new_w[wname].float()
+                with torch.no_grad():
+                    param.copy_(new_w[wname].to(device=param.device, dtype=param.dtype))
+                entry["per_layer"].append({
+                    "layer": layer,
+                    "share": 1.0 / (len(layers) - i),
+                    "len_ratio_mean": len_ratio.mean().item(),
+                    "len_ratio_p90": len_ratio.quantile(0.9).item(),
+                    "len_ratio_max": len_ratio.max().item(),
+                    "frac_len_off_5pct": ((len_ratio - 1).abs() > 0.05).float().mean().item(),
+                    "residual_before": torch.linalg.matrix_norm(resid).item(),
+                    "residual_after": torch.linalg.matrix_norm(V - W1 @ K).item(),
+                    "rel_weight_change": (torch.linalg.matrix_norm(W1 - W0)
+                                          / torch.linalg.matrix_norm(W0)).item(),
+                })
+
+            _K: torch.Tensor
+            H_end: torch.Tensor
+            _K, H_end = self._trace_mose_batch(mt, targets, position, key_layer=z_layer, hidden_layer=z_layer)
+            entry["z_gap_before"] = (Z - _H0).norm(dim=0).mean().item()
+            entry["z_gap_after"] = (Z - H_end).norm(dim=0).mean().item()
+            print(f"[MOSE-paper] position {position}: layers {layers}, mean ||z - h|| "
+                  f"{entry['z_gap_before']:.4g} -> {entry['z_gap_after']:.4g}")
+            info.append(entry)
+        return info
 
 
 # ============================================================

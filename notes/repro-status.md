@@ -90,3 +90,21 @@ cd ~/projects/DOME
 - [ ] Grow disk to 150 GB
 - [ ] Add resume-from-checkpoint to `GR/training.py` (recommended, not yet done)
 - [ ] Commit the four fixes above (currently uncommitted working-tree changes)
+
+## 2026-11-30: folder move, upstream DOME rewrite, dev2 fix, queued runs
+
+- Layout is now `~/projects/GR/{model_editing (this repo), DOME (upstream), MOSE}`;
+  `GR/huggingface` symlinks to `~/projects/huggingface`.
+- `GR/DOME` was reset to upstream `5f6d2bc` (force-pushed rewrite: `dome/` package + `scripts/`).
+  Its `data/nq320k/` symlinks to this repo's data. Results always go to `runs/` here.
+- **dev2 fix.** `prepare_nq320k.py` dropped the 1,794 NQ dev queries of the new docs. Added
+  `data/nq320k/dev2.json` (1,794 q, 1,770 docs) and the line to the script. dev1 and train1/2,
+  qg, docids verified against the raw `dqmis/NQ320K-NCI` files. Note: NCI orders docs by
+  popularity, so the "last 10,000" new docs are the rarest docs (same rule as upstream
+  `split_data.py`).
+- t5-base `34.pt` converted to HF format: `data/output/t5-base-rq-ckpts/hf_34/`.
+- Queue `runs/dome_upstream_queue.sh`: upstream DOME on t5-base, 100 / 1,000 / 10,000 docs,
+  layers 0-4 and 6-10; then t5-large training via `train_gr_accum.py` (upstream recipe,
+  batch 128 x 8 accumulation, bf16, resume) into `data/output/t5-large-dome-gr/`.
+  Watch: `python3 runs/dome_progress.py -w`.
+- `runs/dome_upstream_t5base_100docs_train2test/` is superseded (train2 used as test set).

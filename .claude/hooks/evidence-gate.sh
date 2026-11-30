@@ -3,8 +3,8 @@
 # the last time this hook spoke, in this session.
 #
 # The research analogue of "delete the failing test" is claiming a number that
-# no run produced. Nothing here can execute the pipeline, so the reminder names
-# what an honest report looks like when you cannot run anything.
+# no run produced. The reminder names what an honest report looks like: every
+# number traces to a run on this server, everything else is "unrun".
 #
 # It must stay rare to stay read. `git status` alone is not a change signal:
 # an untracked file (MOSE.py) is listed on every turn forever, which would fire
@@ -37,6 +37,6 @@ jq -nc --arg c "$changed" '{
   hookSpecificOutput: {
     hookEventName: "Stop",
     additionalContext: ("Python changed in the working tree:\n" + $c +
-      "\nBefore reporting: this checkout has no torch, no GPU and no data/, so no result here was measured. Say \"unrun\" for anything not executed on the server, and never quote a metric without the command and log path that produced it. Editing an eval, a metric, a trie or an edit/test split is a change to the experiment, not a bug fix: flag it explicitly.")
+      "\nBefore reporting: a result counts only if a run on this machine produced it (command, git SHA, log path). Say \"unrun\" for anything written but not executed, and never quote a metric without the command and log path that produced it. Editing an eval, a metric, a trie or an edit/test split is a change to the experiment, not a bug fix: flag it explicitly.")
   }
 }'
