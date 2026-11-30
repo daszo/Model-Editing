@@ -18,6 +18,7 @@ Produced files (all consumed by GR/*.py and DOME.py):
   data/nq320k/train2.json             list[[query, docid]] train pairs into corpus2
   data/nq320k/dev.json                list[[query, docid]] valid pairs into corpus1
   data/nq320k/dev1.json               list[[query, docid]] copy of dev.json
+  data/nq320k/dev2.json               list[[query, docid]] valid pairs into corpus2
   data/nq320k/train1.json.qg.json     []  placeholder pseudo-queries (see note below)
   data/nq320k/train2.json.qg.json     []  placeholder pseudo-queries
 
@@ -98,11 +99,13 @@ def main():
     train1 = [p for p in train_pairs if p[1] < split]
     train2 = [p for p in train_pairs if p[1] >= split]
     dev = [p for p in valid_pairs if p[1] < split]
+    dev2 = [p for p in valid_pairs if p[1] >= split]  # test queries of the new docs (upstream DOME's dev2)
 
     write_json(f"{OUT_DIR}/train1.json", train1)
     write_json(f"{OUT_DIR}/train2.json", train2)
     write_json(f"{OUT_DIR}/dev.json", dev)
     write_json(f"{OUT_DIR}/dev1.json", dev)  # code references both dev.json and dev1.json
+    write_json(f"{OUT_DIR}/dev2.json", dev2)  # added 2026-11-30; was silently dropped before
 
     # --- Pseudo-query placeholders (see module docstring) ---
     write_json(f"{OUT_DIR}/train1.json.qg.json", [])

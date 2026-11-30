@@ -4,3 +4,6 @@ dsets/*
 
 # Explanation Gate judge credentials, never commit
 .claude/.env
+
+# Streaming experiment artifacts (logs, results, edited models)
+runs/

@@ -6,15 +6,22 @@ survives a stream of rounds instead of one shot. Read `notes/research-directions
 for the claim under test and `notes/diagnostic-plan.md` for the build plan
 before proposing MOSE work.
 
-## This checkout cannot run anything
+Current direction (2026-11-18): `notes/research-plan.md`. It tests whether golden
+layers (Datta et al., 2026) transfer to GR (RQ1), then either layer cycling
+(Option A) or MOSE vs. additive edits by batch size (Option B). Its Metrics section
+is the results layout every new run follows.
 
-No torch, no transformers, no GPU, no `data/`, no `GR/`. Those live on the home
-lab server (`~/projects/DOME`, its own `.venv`, one 3090). Here you can read,
-edit and parse Python. You cannot import it, train, edit a model or evaluate.
+## This checkout is the server
 
-IMPORTANT: never report a metric, a retrieval score or "it works" from this
-machine. Nothing here has been executed. Say "unrun" and name the command the
-user would run on the server.
+This is the home lab server: `data/`, `GR/`, `runs/`, the project `.venv`
+(torch, transformers) and one 3090. Code here can be imported, smoke-tested
+and run. Use `.venv/bin/python`; the system `python3` has no torch.
+
+IMPORTANT: a metric, a retrieval score or "it works" is reportable only when a
+run on this machine actually produced it, with its command, git SHA and log
+path. Anything written but not executed is "unrun": say so and name the command
+that would run it. Short smoke tests are fine to run; long runs need asking
+(see Long runs).
 
 ## Verify with
 
@@ -86,6 +93,14 @@ and they are not this project's code. Run
 - Every reported number needs the command, the git SHA and the log path that
   produced it. No provenance, no number.
 - Record runs with `/experiment-log` so results stay attributable.
+
+## Run layout and viewing
+
+Every experiment script writes the `runlib.py` layout (`run.json`,
+`metrics.jsonl`, `items.jsonl`, `layers.jsonl`, `logs/main.log`) under
+`runs/<name>/`, and per-query metrics come from `gr_metrics.evaluate_items`.
+After launching anything, tell the user `./exp tail <name> -w`. See
+`notes/results-viewer.md`.
 
 ## Long runs
 

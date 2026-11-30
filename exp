@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""exp: look at experiment runs from the terminal or a browser.
+
+    ./exp ls                     every run: status, phase, progress, headline
+    ./exp tail <run> [-f]        status header + recent log events (-f: follow the raw log)
+    ./exp show <run> [-m R@10]   results table: one row per config, one column per split
+    ./exp layers <run>           which layers were edited and how far the residual moved
+    ./exp serve [--port 8080]    web view of the same, bound to 0.0.0.0 (see notes/results-viewer.md)
+    ./exp import <run>           build run.json + metrics.jsonl for a run from before this layout
+
+<run> is any unique substring of a folder name under runs/.
+Standard library only; works with the system python3.
+"""
+
+import argparse
+import html
+import json
+import os
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runlib import RUNS, read_json, read_jsonl, write_json_atomic  # noqa: E402
+
+BAR: str = "▏▎▍▌▋▊▉█"
+# Untimestamped lines that still mark progress (library prints inside long phases).
+MILESTONES: Tuple[str, ...] = ("covariance cache miss", "covariance cache hit", "[MOSE-paper] position")
+
+
+# ============================================================
+# reading runs
+# ============================================================
+
+def pid_alive(pid: Optional[int]) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def load_run(d: Path) -> Dict[str, Any]:
+    """Manifest with a computed status. Runs from before runlib are 'legacy'."""
+    m: Dict[str, Any]
+    if (d / "run.json").exists():
+        m = read_json(d / "run.json")
+        if m.get("status") == "running" and not pid_alive(m.get("pid")):
+            m["status"] = "died"
+    else:
+        m = {"name": d.name, "status": "legacy", "phase": "-", "headline": None,
+             "updated": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d.stat().st_mtime))}
+        if (d / "results.json").exists() or any(d.glob("*/results.json")):
+            m["headline"] = "old layout; `./exp import " + d.name + "` to view"
+    m["name"] = d.name
+    m["dir"] = d
+    return m
+
+
+def all_runs() -> List[Dict[str, Any]]:
+    if not RUNS.exists():
+        return []
+    runs: List[Dict[str, Any]] = [load_run(d) for d in RUNS.iterdir() if d.is_dir() and not d.name.startswith(("_", "."))]
+    return sorted(runs, key=lambda r: r.get("updated") or "", reverse=True)
+
+
+def find_run(q: str) -> Path:
+    exact: Path = RUNS / q
+    if exact.is_dir():
+        return exact
+    hits: List[Path] = [d for d in RUNS.iterdir() if d.is_dir() and q in d.name]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        sys.exit(f"no run matches '{q}'. Try ./exp ls")
+    sys.exit(f"'{q}' matches several runs: " + ", ".join(h.name for h in hits))
+
+
+def progress_str(m: Dict[str, Any]) -> str:
+    p: Optional[Dict[str, Any]] = m.get("progress")
+    if not p:
+        return ""
+    s: str = ""
+    if p.get("total"):
+        s = f"{p.get('done', 0)}/{p['total']}"
+    if p.get("note"):
+        s = (s + " " if s else "") + str(p["note"])
+    return s
+
+
+def age(ts: Optional[str]) -> str:
+    if not ts:
+        return "?"
+    try:
+        sec: float = time.time() - time.mktime(time.strptime(ts, "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        return "?"
+    if sec < 90:
+        return f"{sec:.0f}s ago"
+    if sec < 5400:
+        return f"{sec / 60:.0f}m ago"
+    if sec < 172800:
+        return f"{sec / 3600:.0f}h ago"
+    return f"{sec / 86400:.0f}d ago"
+
+
+def main_log(d: Path, m: Dict[str, Any]) -> Optional[Path]:
+    logs: List[str] = list(m.get("logs") or [])
+    cand: List[Path] = [d / x for x in logs if (d / x).exists()]
+    if not cand:
+        cand = sorted(list(d.glob("logs/*.log")) + list(d.glob("*.log")) + list(d.glob("*.out")),
+                      key=lambda p: p.stat().st_mtime, reverse=True)
+    return cand[0] if cand else None
+
+
+def log_events(path: Path, n: int) -> List[str]:
+    """Timestamped lines plus the latest progress-bar fragment."""
+    try:
+        raw: str = path.read_bytes()[-20_000_000:].decode("utf-8", "replace")
+    except OSError:
+        return []
+    lines: List[str] = raw.replace("\r", "\n").split("\n")
+    events: List[str] = [x for x in lines if x.startswith("[20") or any(k in x for k in MILESTONES)]
+    bars: List[str] = [x.strip() for x in lines if "%|" in x]
+    out: List[str] = events[-n:]
+    if bars:
+        out.append("  ⏳ " + bars[-1][:150])
+    return out
+
+
+# ============================================================
+# metrics
+# ============================================================
+
+STATUS_ICON: Dict[str, str] = {"running": "▶", "done": "✓", "failed": "✗", "died": "☠", "legacy": "·"}
+
+
+def load_metrics(d: Path) -> List[Dict[str, Any]]:
+    return list(read_jsonl(d / "metrics.jsonl"))
+
+
+def pivot(rows: List[Dict[str, Any]], metric: str) -> Tuple[List[str], List[str], Dict[Tuple[str, str], Dict[str, Any]]]:
+    """config x split table for one metric; last value wins (re-scored configs)."""
+    configs: List[str] = []
+    splits: List[str] = []
+    cell: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    r: Dict[str, Any]
+    for r in rows:
+        if r.get("metric") != metric:
+            continue
+        c: str = str(r.get("config", r.get("method", "?"))) + (" *test" if r.get("selected") else "")
+        sp: str = str(r.get("split", "-"))
+        if c not in configs:
+            configs.append(c)
+        if sp not in splits:
+            splits.append(sp)
+        cell[(c, sp)] = r
+    return configs, splits, cell
+
+
+def bar(v: float, vmax: float, width: int = 10) -> str:
+    if vmax <= 0:
+        return ""
+    units: float = max(0.0, min(1.0, v / vmax)) * width * 8
+    full: int = int(units // 8)
+    rem: int = int(units % 8)
+    return "█" * full + (BAR[rem - 1] if rem else "")
+
+
+def fmt(v: Any) -> str:
+    if v is None:
+        return "–"
+    if isinstance(v, float):
+        if abs(v) >= 100:
+            return f"{v:.0f}"
+        return f"{v:.3f}"
+    return str(v)
+
+
+# ============================================================
+# commands
+# ============================================================
+
+def cmd_ls(_a: argparse.Namespace) -> None:
+    runs: List[Dict[str, Any]] = all_runs()
+    if not runs:
+        print("no runs under", RUNS)
+        return
+    w: int = max(len(r["name"]) for r in runs)
+    print(f"  {'run'.ljust(w)}  {'status':8} {'updated':9}  phase / headline")
+    r: Dict[str, Any]
+    for r in runs:
+        st: str = r["status"]
+        detail: str = progress_str(r) if st == "running" else (r.get("headline") or "")
+        ph: str = r.get("phase") or ""
+        line: str = f"{STATUS_ICON.get(st, '?')} {r['name'].ljust(w)}  {st:8} {age(r.get('updated')):9}  "
+        line += (f"{ph}: {detail}" if st == "running" else detail)
+        print(line)
+    print("\n./exp tail <run>   ./exp show <run>   (any unique part of the name)")
+
+
+def cmd_tail(a: argparse.Namespace) -> None:
+    d: Path = find_run(a.run)
+    m: Dict[str, Any] = load_run(d)
+    lp: Optional[Path] = main_log(d, m)
+    if a.follow:
+        if not lp:
+            sys.exit("no log file found")
+        print(f"following {lp} (Ctrl+C leaves; the run keeps going)")
+        os.execvp("tail", ["tail", "-n", "40", "-F", str(lp)])
+    while True:
+        m = load_run(d)
+        out: List[str] = [f"{STATUS_ICON.get(m['status'], '?')} {d.name}   {m['status']}   phase: {m.get('phase')}"
+                          f"   {progress_str(m)}   (updated {age(m.get('updated'))})"]
+        prov: Dict[str, Any] = m.get("provenance") or {}
+        if prov:
+            out.append(f"  started {m.get('started')}   sha {str(prov.get('git_sha'))[:7]}"
+                       f"{' +dirty' if prov.get('dirty') else ''}")
+            out.append(f"  cmd: {prov.get('command')}")
+        if m.get("headline"):
+            out.append(f"  headline: {m['headline']}")
+        out.append(f"  log: {lp}")
+        if m["status"] == "running":
+            g: Any = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,power.draw,temperature.gpu",
+                                     "--format=csv,noheader"], capture_output=True, text=True)
+            if g.returncode == 0 and g.stdout.strip():
+                out.append(f"  GPU: {g.stdout.strip()}  (util, mem, power, temp)")
+        out.append("")
+        out += log_events(lp, a.n) if lp else ["(no log yet)"]
+        if not a.watch:
+            print("\n".join(out))
+            return
+        print("\033[2J\033[H" + "\n".join(out) + f"\n\n(refreshing every {a.watch}s, Ctrl+C leaves; run keeps going)")
+        try:
+            time.sleep(a.watch)
+        except KeyboardInterrupt:
+            return
+
+
+def cmd_show(a: argparse.Namespace) -> None:
+    d: Path = find_run(a.run)
+    rows: List[Dict[str, Any]] = load_metrics(d)
+    if not rows:
+        sys.exit(f"{d.name} has no metrics.jsonl yet" + (" (old layout: ./exp import " + d.name + ")"
+                                                          if not (d / "run.json").exists() else ""))
+    metrics_avail: List[str] = sorted({str(r.get("metric")) for r in rows})
+    ms: List[str] = a.metric.split(",") if a.metric else [x for x in ("R@10", "objective", "edit_seconds")
+                                                              if x in metrics_avail]
+    m: str
+    for m in ms:
+        configs: List[str]
+        splits: List[str]
+        cell: Dict[Tuple[str, str], Dict[str, Any]]
+        configs, splits, cell = pivot(rows, m)
+        if a.split:
+            splits = [s for s in splits if s in a.split.split(",")]
+        if not configs:
+            print(f"(no rows for metric {m})")
+            continue
+        vals: List[float] = [float(cell[k]["value"]) for k in cell if isinstance(cell[k].get("value"), (int, float))]
+        vmax: float = max(vals) if vals else 0.0
+        cw: int = max(len(c) for c in configs)
+        print(f"\n{m}" + ("   (± = SEM)" if any(cell[k].get("sem") for k in cell) else ""))
+        print("  " + "config".ljust(cw) + "".join(f"  {s:>22}" for s in splits))
+        c: str
+        for c in configs:
+            line: str = "  " + c.ljust(cw)
+            s: str
+            for s in splits:
+                r: Optional[Dict[str, Any]] = cell.get((c, s))
+                if r is None:
+                    line += f"  {'':>22}"
+                    continue
+                v: Any = r.get("value")
+                txt: str = fmt(v) + (f"±{r['sem']:.3f}" if r.get("sem") else "")
+                b: str = bar(float(v), vmax, 8) if isinstance(v, (int, float)) and m != "edit_seconds" else ""
+                line += f"  {txt:>13} {b:<8}"
+            print(line)
+    print(f"\nmetrics available: {', '.join(metrics_avail)}   (-m a,b to choose, -s split to filter)")
+
+
+def cmd_layers(a: argparse.Namespace) -> None:
+    d: Path = find_run(a.run)
+    rows: List[Dict[str, Any]] = list(read_jsonl(d / "layers.jsonl"))
+    if not rows:
+        sys.exit("no layers.jsonl in " + d.name)
+    by: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    r: Dict[str, Any]
+    for r in rows:
+        by[str(r.get("config"))].append(r)
+    c: str
+    for c, rs in by.items():
+        print(f"\n{c}")
+        print(f"  {'batch':>5} {'pos':>3} {'layers':12} {'layer':>5} {'resid before':>12} {'after':>10} {'drop':>6} "
+              f"{'ΔW/W':>7} {'p(z)':>5} {'|δ|/|h|':>7} {'len ratio':>9}")
+        for r in rs[:a.n]:
+            rb: float = float(r.get("residual_before") or 0)
+            ra: float = float(r.get("residual_after") or 0)
+            drop: str = f"{1 - ra / rb:.0%}" if rb else "–"
+            print(f"  {r.get('batch', 0):>5} {str(r.get('position', '-')):>3} {str(r.get('layers', '-')):12} "
+                  f"{r.get('layer'):>5} {rb:>12.4g} {ra:>10.4g} {drop:>6} {float(r.get('rel_weight_change') or 0):>7.3f} "
+                  f"{fmt(r.get('mean_p_target_at_z')):>5} {fmt(r.get('mean_delta_over_h')):>7} {fmt(r.get('len_ratio_mean')):>9}")
+        if len(rs) > a.n:
+            print(f"  ... {len(rs) - a.n} more (-n)")
+
+
+# ============================================================
+# import of pre-runlib runs
+# ============================================================
+
+def cmd_import(a: argparse.Namespace) -> None:
+    """Translate the two old result formats into run.json + metrics.jsonl. Reads only."""
+    d: Path = find_run(a.run)
+    if (d / "metrics.jsonl").exists() and not a.force:
+        sys.exit(f"{d.name} already has metrics.jsonl (--force to rebuild)")
+    rows: List[Dict[str, Any]] = []
+    prov: Dict[str, Any] = {}
+    kind: str = "legacy"
+
+    def add(base: Dict[str, Any], split: str, ev: Dict[str, Any]) -> None:
+        k: str
+        for k, v in ev.items():
+            if k != "n" and isinstance(v, (int, float)):
+                rows.append({**base, "split": split, "metric": k, "value": v, "n": ev.get("n")})
+
+    if (d / "results.json").exists() and "sweep" in read_json(d / "results.json"):
+        res: Dict[str, Any] = read_json(d / "results.json")
+        prov, kind = res.get("provenance", {}), "lambda_sweep"
+        add({"method": "no_edit", "config": "no_edit"}, "learn", res["base"]["learn"])
+        for sp in ("retain", "efficacy"):
+            add({"method": "no_edit", "config": "no_edit"}, sp, res["base"][sp])
+        for meth, sw in res["sweep"].items():
+            for row in sw:
+                base: Dict[str, Any] = {"method": meth, "config": f"{meth}|lam{row['lam']:g}", "lambda": row["lam"]}
+                for sp, ev in row["eval"].items():
+                    add(base, sp, ev)
+                rows.append({**base, "split": "val", "metric": "objective", "value": row["objective"]})
+                rows.append({**base, "split": "-", "metric": "edit_seconds", "value": row["seconds"]})
+        for sp, ev in res.get("base_test", {}).items():
+            add({"method": "no_edit", "config": "no_edit", "selected": True}, sp, ev)
+        for meth, sel in res.get("selected", {}).items():
+            for sp, ev in sel["test"].items():
+                add({"method": meth, "config": f"{meth}|lam{sel['lam']:g}", "lambda": sel["lam"], "selected": True},
+                    sp, ev)
+    elif any(d.glob("*/results.json")):
+        kind = "stream"
+        base_p: Path = d / "base.json"
+        if base_p.exists():
+            b: Dict[str, Any] = read_json(base_p)
+            prov = b.get("provenance", {})
+            add({"method": "no_edit", "config": "no_edit", "round": 0}, "init", b.get("init_round", {}))
+        for rp in sorted(d.glob("*/results.json")):
+            res = read_json(rp)
+            meth = res.get("method", rp.parent.name)
+            for rd in res.get("rounds", []):
+                base = {"method": meth, "config": f"{meth}|round{rd['round']:02d}", "round": rd["round"]}
+                for sp, ev in rd["eval"].items():
+                    add(base, sp, ev)
+                rows.append({**base, "split": "-", "metric": "edit_seconds", "value": rd["edit_seconds"]})
+            for sp, ev in (res.get("final") or {}).items():
+                add({"method": meth, "config": f"{meth}|final", "selected": True}, f"final_{sp}", ev)
+    else:
+        sys.exit(f"don't know the format of {d.name}")
+
+    with open(d / "metrics.jsonl", "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    if not (d / "run.json").exists() or a.force:
+        write_json_atomic(d / "run.json", {
+            "name": d.name, "kind": kind, "status": "done", "legacy": True, "pid": None,
+            "started": prov.get("time"), "updated": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(max(
+                p.stat().st_mtime for p in list(d.glob("results.json")) + list(d.glob("*/results.json"))))),
+            "phase": "done", "progress": None, "provenance": prov, "config": {},
+            "logs": [str(p.relative_to(d)) for p in sorted(d.glob("logs/*.log")) + sorted(d.glob("*.log"))],
+            "headline": "imported from the old layout; names inside logs may use the former folder name",
+        })
+    print(f"wrote {len(rows)} metric rows to {d / 'metrics.jsonl'}")
+
+
+# ============================================================
+# web view
+# ============================================================
+
+CSS: str = """
+:root{--bg:#fbfbfa;--fg:#1d1d1b;--mut:#6b6b66;--line:#e3e2de;--acc:#2f6fdf;--ok:#1e8a4c;--bad:#c4372c;--card:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#161615;--fg:#ecebe7;--mut:#9a9993;--line:#2e2d2b;--acc:#77a6ff;--ok:#5cc489;--bad:#ff7a6e;--card:#1f1f1d}}
+body{background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif;margin:0;padding:16px;max-width:1200px}
+a{color:var(--acc)} h1{font-size:20px} h2{font-size:16px;margin-top:28px}
+table{border-collapse:collapse;width:100%;background:var(--card);font-variant-numeric:tabular-nums}
+td,th{border-bottom:1px solid var(--line);padding:5px 8px;text-align:left;white-space:nowrap}
+th{color:var(--mut);font-weight:600} .wrap{overflow-x:auto}
+.mut{color:var(--mut)} .running{color:var(--acc)} .done{color:var(--ok)} .failed,.died{color:var(--bad)}
+pre{background:var(--card);border:1px solid var(--line);padding:10px;overflow-x:auto;font-size:12px}
+.barc{display:inline-block;height:9px;background:var(--acc);border-radius:2px;vertical-align:middle;margin-left:6px;opacity:.75}
+"""
+
+
+def page(title: str, body: str, refresh: int = 30) -> bytes:
+    return (f"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,"
+            f"initial-scale=1'><meta http-equiv=refresh content={refresh}><title>{html.escape(title)}</title>"
+            f"<style>{CSS}</style></head><body>{body}</body></html>").encode()
+
+
+def html_index() -> bytes:
+    rows: List[str] = []
+    for r in all_runs():
+        st: str = r["status"]
+        detail: str = progress_str(r) if st == "running" else (r.get("headline") or "")
+        rows.append(f"<tr><td><a href='/run/{html.escape(r['name'])}'>{html.escape(r['name'])}</a></td>"
+                    f"<td class={st}>{st}</td><td class=mut>{age(r.get('updated'))}</td>"
+                    f"<td>{html.escape(str(r.get('phase') or ''))}</td><td>{html.escape(detail)}</td></tr>")
+    body: str = ("<h1>Runs</h1><div class=wrap><table><tr><th>run</th><th>status</th><th>updated</th><th>phase</th>"
+                 "<th>progress / headline</th></tr>" + "".join(rows) + "</table></div>"
+                 "<p class=mut>Refreshes every 30 s. Same data as <code>./exp ls</code>.</p>")
+    return page("Runs", body)
+
+
+def html_run(name: str, metric_q: Optional[str]) -> bytes:
+    d: Path = find_run(name)
+    m: Dict[str, Any] = load_run(d)
+    rows: List[Dict[str, Any]] = load_metrics(d)
+    prov: Dict[str, Any] = m.get("provenance") or {}
+    parts: List[str] = [f"<p><a href='/'>← all runs</a></p><h1>{html.escape(d.name)}</h1>",
+                        f"<p><b class={m['status']}>{m['status']}</b> · phase {html.escape(str(m.get('phase')))} "
+                        f"{html.escape(progress_str(m))} · updated {age(m.get('updated'))}</p>"]
+    if m.get("question"):
+        parts.append(f"<p>{html.escape(m['question'])}</p>")
+    if m.get("headline"):
+        parts.append(f"<p><b>{html.escape(m['headline'])}</b></p>")
+    if prov:
+        parts.append(f"<p class=mut>sha {html.escape(str(prov.get('git_sha'))[:7])}"
+                     f"{' +dirty' if prov.get('dirty') else ''} · started {html.escape(str(m.get('started')))}<br>"
+                     f"<code>{html.escape(str(prov.get('command')))}</code></p>")
+    avail: List[str] = sorted({str(r.get("metric")) for r in rows})
+    chosen: List[str] = metric_q.split(",") if metric_q else [x for x in ("R@10", "MRR@10", "tok_acc", "agree_base",
+                                                                              "objective", "edit_seconds") if x in avail]
+    if avail:
+        parts.append("<p class=mut>metrics: " + " ".join(
+            f"<a href='/run/{html.escape(d.name)}?m={html.escape(x)}'>{html.escape(x)}</a>" for x in avail) + "</p>")
+    for met in chosen:
+        configs, splits, cell = pivot(rows, met)
+        if not configs:
+            continue
+        vals: List[float] = [float(cell[k]["value"]) for k in cell if isinstance(cell[k].get("value"), (int, float))]
+        vmax: float = max(vals) if vals else 0.0
+        t: List[str] = [f"<h2>{html.escape(met)}</h2><div class=wrap><table><tr><th>config</th>"
+                        + "".join(f"<th>{html.escape(s)}</th>" for s in splits) + "</tr>"]
+        for c in configs:
+            t.append(f"<tr><td>{html.escape(c)}</td>")
+            for s in splits:
+                r: Optional[Dict[str, Any]] = cell.get((c, s))
+                if r is None:
+                    t.append("<td></td>")
+                    continue
+                v: Any = r.get("value")
+                w: int = int(80 * float(v) / vmax) if isinstance(v, (int, float)) and vmax > 0 and v > 0 else 0
+                sem: str = f"<span class=mut> ±{r['sem']:.3f}</span>" if r.get("sem") else ""
+                t.append(f"<td>{fmt(v)}{sem}<span class=barc style='width:{w}px'></span></td>")
+            t.append("</tr>")
+        t.append("</table></div>")
+        parts.append("".join(t))
+    lp: Optional[Path] = main_log(d, m)
+    if lp:
+        parts.append(f"<h2>log <span class=mut>{html.escape(str(lp.relative_to(d)))}</span></h2><pre>"
+                     + html.escape("\n".join(log_events(lp, 40))) + "</pre>")
+    return page(d.name, "".join(parts))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802
+        u: Any = urlparse(self.path)
+        try:
+            body: bytes
+            if u.path in ("/", "/index.html"):
+                body = html_index()
+            elif u.path.startswith("/run/"):
+                q: Dict[str, List[str]] = parse_qs(u.query)
+                body = html_run(unquote(u.path[5:]), (q.get("m") or [None])[0])
+            else:
+                self.send_error(404)
+                return
+        except SystemExit as e:
+            body = page("error", f"<p>{html.escape(str(e))}</p><p><a href='/'>back</a></p>")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+def cmd_serve(a: argparse.Namespace) -> None:
+    srv: ThreadingHTTPServer = ThreadingHTTPServer((a.host, a.port), Handler)
+    ip: str = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()[0:1][0] \
+        if subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.strip() else "localhost"
+    print(f"serving runs/ on http://{ip}:{a.port}  (bound to {a.host}; Ctrl+C stops)")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def main() -> None:
+    ap: argparse.ArgumentParser = argparse.ArgumentParser(description=__doc__,
+                                                          formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub: Any = ap.add_subparsers(dest="cmd")
+    sub.add_parser("ls")
+    p: argparse.ArgumentParser = sub.add_parser("tail")
+    p.add_argument("run")
+    p.add_argument("-n", type=int, default=15, help="log events to show")
+    p.add_argument("-f", "--follow", action="store_true", help="follow the raw log (tail -F)")
+    p.add_argument("-w", "--watch", type=int, nargs="?", const=15, default=0, help="refresh every N s (default 15)")
+    p = sub.add_parser("show")
+    p.add_argument("run")
+    p.add_argument("-m", "--metric", default="")
+    p.add_argument("-s", "--split", default="")
+    p = sub.add_parser("layers")
+    p.add_argument("run")
+    p.add_argument("-n", type=int, default=40)
+    p = sub.add_parser("serve")
+    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--host", default="0.0.0.0")
+    p = sub.add_parser("import")
+    p.add_argument("run")
+    p.add_argument("--force", action="store_true")
+    a: argparse.Namespace = ap.parse_args()
+    {"ls": cmd_ls, "tail": cmd_tail, "show": cmd_show, "layers": cmd_layers, "serve": cmd_serve,
+     "import": cmd_import, None: cmd_ls}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
