@@ -32,8 +32,15 @@ Requires no network. After installing, open Claude Code in the target and run
 
 `CLAUDE.md` at the repo root, loaded every session. Deliberately short. It
 carries only what cannot be derived from the code: the laptop/server split, the
-DOME-frozen and MOSE-working roles, CRLF, the run costs, the Python style rule,
-the experiment integrity rules, and the entry-point mismatch below.
+`util/` layout and where the contribution lives, CRLF, the run costs, the
+Python style rule, the experiment integrity rules, the dead worker functions,
+and what changed about the edit entry point.
+
+Note on DOME.py: it was a frozen, hook-protected baseline until the `util/`
+split. It is now an ordinary 36-line entry point with no special protection.
+The pristine upstream copy is the git blob `778cb53:DOME.py`, which history
+keeps immutable without a hook, and which `check.sh` verifies the extracted
+modules against.
 
 ## Hooks
 

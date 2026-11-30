@@ -30,9 +30,13 @@ For the component you are given:
    preservation constraint is fitted on the initial corpus only; a method
    extended across rounds must say what protects documents added in earlier
    rounds, and if nothing does, that is a finding.
-5. Check the DOME-to-MOSE diff is the whole change: run
-   `diff DOME.py MOSE.py` and confirm every hunk is part of the method, not
-   incidental edits riding along.
+5. Check the change is confined to the method. `MOSE.py` should contain
+   nothing but MOSE, so read it whole and confirm every part belongs to the
+   method rather than being incidental edits riding along. Then check whether
+   `util/` was touched: those modules are the shared DOME implementation, so a
+   change there alters the baseline MOSE is compared against. Run
+   `.claude/scripts/check.sh` and confirm step 2 still reports the extracted
+   modules matching upstream `778cb53:DOME.py`.
 
 Report findings as: paper says X (section), code does Y (`MOSE.py:NNN`),
 consequence Z. Rank by whether the difference changes the numbers.

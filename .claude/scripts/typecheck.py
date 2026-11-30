@@ -40,8 +40,33 @@ import sys
 from pathlib import Path
 from typing import Final, Iterator, NamedTuple
 
-BASELINE_FILE: Final[str] = "DOME.py"
-SCOPED_TO_BASELINE: Final[frozenset[str]] = frozenset({"MOSE.py"})
+# Modules whose pre-existing content lives at a git revision rather than in the
+# working tree. These nine are the upstream DOME.py cut into pieces: the code is
+# inherited, not written here, so it stays baselined exactly as it did while it
+# was one file. Each piece is diffed against the whole original; the lines that
+# came from it match and go quiet, and only what the split actually introduced
+# (module docstrings, redistributed imports, `run`) is treated as new.
+#
+# Without this the ratchet sees nine untracked files holding 2,700 unannotated
+# lines and reports 372 findings, none of them code anyone wrote here.
+#
+# DOME.py and MOSE.py are deliberately absent: after the split both contain
+# nothing but their own new code, so all of it is checked.
+UPSTREAM: Final[str] = "778cb53:DOME.py"
+GIT_BASELINE: Final[dict[str, str]] = {
+    name: UPSTREAM
+    for name in (
+        "hparams.py",
+        "covariance.py",
+        "model.py",
+        "workers.py",
+        "editor.py",
+        "cli.py",
+        "data.py",
+        "persistence.py",
+        "pipeline.py",
+    )
+}
 
 
 class Finding(NamedTuple):
@@ -77,10 +102,11 @@ def scope_for(path: Path, source: str) -> set[int] | None:
     lines: list[str] = source.splitlines()
     root: Path = path.parent if path.parent.exists() else Path(".")
 
-    if path.name in SCOPED_TO_BASELINE:
-        baseline: Path = path.parent / BASELINE_FILE
-        if baseline.is_file():
-            return _changed(lines, baseline.read_text(errors="replace").splitlines())
+    top0: str | None = _git(["rev-parse", "--show-toplevel"], root)
+    if path.name in GIT_BASELINE and top0 is not None:
+        blob: str | None = _git(["show", GIT_BASELINE[path.name]], Path(top0.strip()))
+        if blob is not None:
+            return _changed(lines, blob.splitlines())
         return None
 
     top: str | None = _git(["rev-parse", "--show-toplevel"], root)

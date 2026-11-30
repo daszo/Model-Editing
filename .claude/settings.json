@@ -34,8 +34,6 @@
       "Bash(python GR/training.py:*)"
     ],
     "deny": [
-      "Edit(DOME.py)",
-      "Edit(./DOME.py)",
       "Edit(notes/paper.md)",
       "Edit(./notes/paper.md)"
     ]

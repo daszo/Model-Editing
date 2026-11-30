@@ -12,7 +12,9 @@ is preserved in git and can be restored at any time with:
 
 from typing import Any, Dict, List
 
-from common import ModelAndTokenizer, T5DocIDDOME, run
+from util.editor import T5DocIDDOME
+from util.model import ModelAndTokenizer
+from util.pipeline import run
 
 
 def apply_dome(

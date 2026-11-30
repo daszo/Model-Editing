@@ -27,18 +27,40 @@ PYCHK
 done < <(git ls-files '*.py'; git ls-files --others --exclude-standard '*.py')
 [ $fail -eq 0 ] && note "ok, all tracked .py parse"
 
-echo "2. Baseline untouched"
-if git rev-parse --verify HEAD >/dev/null 2>&1; then
-  if git diff --quiet HEAD -- DOME.py 2>/dev/null; then
-    note "ok, DOME.py matches HEAD"
+echo "2. Inherited code matches upstream"
+# DOME.py was the frozen baseline until it was split into util/. The invariant
+# that replaced "DOME.py is byte-identical to HEAD" is this: the nine extracted
+# modules must still contain the upstream code verbatim. The split was supposed
+# to move lines, not edit them, so anything below 100% here means the refactor
+# silently changed DOME's behaviour.
+#
+# Known and intended exceptions, all in the old main() which became
+# pipeline.run(): the editor call, the banner strings and the arguments to the
+# call that never existed.
+if git cat-file -e 778cb53:DOME.py 2>/dev/null; then
+  pct=$(git show 778cb53:DOME.py 2>/dev/null | python3 -c '
+import sys, pathlib
+up = [l.rstrip() for l in sys.stdin.read().splitlines()]
+up = {l for l in up if l.strip() and not l.strip().startswith(("#", chr(34)*3, "'"'"'"*3))}
+cur = set()
+for m in ("hparams","covariance","model","workers","editor","cli","data","persistence","pipeline"):
+    p = pathlib.Path("util", m + ".py")
+    if p.is_file():
+        cur |= {l.rstrip() for l in p.read_text(errors="replace").splitlines()}
+print(len(up & cur) * 100 // len(up) if up else 0)
+' 2>/dev/null)
+  if [ "${pct:-0}" -ge 95 ]; then
+    note "ok, ${pct}% of upstream code lines present verbatim in util/"
   else
-    note "FAIL DOME.py differs from HEAD. It is the frozen upstream baseline that MOSE is measured against."
+    note "FAIL only ${pct}% of upstream DOME.py survives in util/; the split changed code, not just its location."
     fail=1
   fi
+else
+  note "skipped, upstream blob 778cb53:DOME.py not reachable"
 fi
 
 echo "3. Line endings"
-for f in DOME.py MOSE.py; do
+for f in DOME.py MOSE.py util/editor.py; do
   [ -f "$f" ] || continue
   if head -c 20000 "$f" | grep -qU $'\r'; then
     note "ok, $f still CRLF"

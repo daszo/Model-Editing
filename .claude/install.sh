@@ -171,13 +171,27 @@ t() {
 }
 rc=0
 t deny  'rm -rf data/nq320k'          || rc=1
+t deny  'rm ../huggingface/34.pt'     || rc=1
 t allow 'ls data/'                    || rc=1
-t allow 'diff DOME.py MOSE.py'        || rc=1
+t allow 'printf "a -> DOME.py"'       || rc=1
 
-got=$(jq -nc '{tool_name:"Edit",tool_input:{file_path:"'"$TARGET"'/DOME.py"}}' \
-      | "$TARGET/.claude/hooks/protect-baseline.sh" 2>/dev/null \
-      | jq -r '.hookSpecificOutput.permissionDecision // "allow"')
-[ "$got" = "deny" ] && say "ok, DOME.py edit -> deny" || { say "FAIL DOME.py edit -> $got"; rc=1; }
+# notes/paper.md is the only file the baseline hook still guards. DOME.py was
+# dropped from it when the util/ split made it an ordinary source file.
+# A silent hook means allow: it exits 0 printing nothing, so jq never runs and
+# its // default never fires. Normalize before comparing.
+edit_decision() {
+  local out
+  out=$(jq -nc --arg f "$1" '{tool_name:"Edit",tool_input:{file_path:$f}}' \
+        | "$TARGET/.claude/hooks/protect-baseline.sh" 2>/dev/null)
+  if [ -z "$out" ]; then printf 'allow'
+  else printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"'; fi
+}
+
+got=$(edit_decision "$TARGET/notes/paper.md")
+[ "$got" = "deny" ] && say "ok, notes/paper.md edit -> deny" || { say "FAIL paper.md edit -> $got"; rc=1; }
+
+got=$(edit_decision "$TARGET/DOME.py")
+[ "$got" = "allow" ] && say "ok, DOME.py edit -> allow (no longer guarded)" || { say "FAIL DOME.py edit -> $got"; rc=1; }
 
 tmp="$(mktemp -d)"; printf 'x = 1\n' > "$tmp/probe.py"
 out=$("$TARGET/.claude/scripts/typecheck.py" "$tmp/probe.py" 2>&1 || true)

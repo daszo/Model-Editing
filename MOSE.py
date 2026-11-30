@@ -22,7 +22,9 @@ from tqdm import tqdm
 from util import nethook
 from dsets import KnownsDataset
 
-from common import ModelAndTokenizer, T5DocIDDOME, run
+from util.editor import T5DocIDDOME
+from util.model import ModelAndTokenizer
+from util.pipeline import run
 
 
 class T5DocIDMOSE(T5DocIDDOME):

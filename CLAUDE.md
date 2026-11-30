@@ -19,28 +19,46 @@ user would run on the server.
 ## Verify with
 
 ```bash
-.claude/scripts/check.sh      # syntax, baseline intact, line endings
+.claude/scripts/check.sh   # syntax, upstream fidelity, line endings, type hints
 ```
 
 That is the whole local loop. It proves the code parses, not that it is correct.
 
-## File roles
+## Layout
+
+The original DOME.py was a 2,828-line monolith. It is now split: everything the
+two methods share lives in `util/`, and each entry point holds only what is
+unique to it.
 
 | Path | Role |
-| ---------------------------- | -------------------------------------------- |
-| `DOME.py` | Frozen upstream baseline. Never edit. Hook-blocked. |
-| `MOSE.py` | The working copy. All MOSE changes go here. |
+| ------------------------------ | ---------------------------------------------- |
+| `MOSE.py` | The contribution. 530 lines of method plus its wiring. |
+| `DOME.py` | Entry point only: which editor, which update. |
+| `util/editor.py` | `T5DocIDDOME`, the shared edit machinery. |
+| `util/pipeline.py` | `run()`, the pipeline both entry points call. |
+| `util/hparams.py` | `T5DocIDEditHyperParams`, including the MOSE fields. |
+| `util/covariance.py` | `CovarianceManager`. |
+| `util/model.py` | `ModelAndTokenizer`. |
+| `util/cli.py` | Argument parsing and initialization. |
+| `util/data.py` | Loading and interleaving edit requests. |
+| `util/persistence.py` | Saving the edited model. |
+| `util/workers.py` | Two multiprocessing workers. See dead code below. |
+| `util/nethook.py` | Upstream activation hooks. Not a Claude Code hook. |
 | `notes/paper.md` | Transcript of the source papers. Read-only. |
 | `notes/repro-status.md` | Runbook and current state. Update when state changes. |
 | `notes/research-directions.md` | Lit check and the argument. |
 | `notes/diagnostic-plan.md` | Spec for the streaming diagnostic. |
 
-`MOSE.py` is currently a byte-identical copy of `DOME.py`. Both are CRLF
-upstream; keep them CRLF or the diff shows all 2,828 lines as changed.
+The pristine upstream DOME.py is preserved at `778cb53` and is the reference
+the `util/` modules are checked against. Restore it with
+`git checkout 778cb53 -- DOME.py`.
 
-The DOME-to-MOSE diff is the contribution. Keep it readable: no reformatting,
-no renaming, no drive-by cleanups in `MOSE.py`. If a change is not MOSE, it
-does not belong in that diff.
+MOSE.py is the contribution now; there is no longer a DOME-to-MOSE diff to
+read. Keep MOSE.py that way: nothing belongs in it that is not MOSE. Anything
+both methods need goes in `util/`.
+
+`MOSE.py`, `DOME.py` and the `util/` modules are CRLF upstream. Keep them CRLF
+or the diff shows every line as changed.
 
 ## Python style
 
@@ -49,11 +67,14 @@ return type. Where Python has no inline annotation syntax (loop targets,
 `with` targets, tuple unpacking), pre-declare the name above the statement.
 
 Enforced as a ratchet by `.claude/scripts/typecheck.py`: only new and changed
-lines are checked, so the pre-existing backlog stays baselined. For `MOSE.py`
-that means lines differing from the `DOME.py` baseline. Never retrofit
-annotations onto inherited DOME lines; it would bury the method in a
-2,828-line diff. Run `.claude/scripts/typecheck.py --all <file>` to see the
-backlog deliberately.
+lines are checked, so the pre-existing backlog stays baselined. The nine
+extracted `util/` modules are diffed against the upstream `778cb53:DOME.py`,
+so inherited lines stay quiet; `MOSE.py` and `DOME.py` are checked whole,
+because after the split both contain nothing but their own new code.
+
+Never retrofit annotations onto inherited DOME lines. There are 372 of them
+and they are not this project's code. Run
+`.claude/scripts/typecheck.py --all <file>` to see the backlog deliberately.
 
 ## Experiment integrity
 
@@ -72,16 +93,29 @@ Full training is roughly 4.5 days on the 3090 and the pipeline needs about
 85 GB free. Never start a training or editing run without asking first.
 `GR/training.py` has no resume: a crash restarts from epoch 0.
 
-## Known gotcha: the edit entry point does not match
+## The edit entry point, and what changed about it
 
-`main()` calls `editor.apply_docid_edit(mt=..., edit_requests=..., copy=...,
-return_orig_weights=..., cov_data_file=..., accumulated_kk=...,
-use_multiprocessing=...)` and unpacks two values (`MOSE.py:2788`). No such
-method exists. `T5DocIDDOME` defines `apply_dome_edit(self, mt, edit_targets,
-keep_original_weights=True)` returning one object (`MOSE.py:1892`). Name,
-signature and arity all differ, so stage 3 raises `AttributeError` as shipped.
-`notes/diagnostic-plan.md` repeats the wrong name when it says round chaining
-is just repeated calls. Reconcile this before building streaming on top of it.
+Upstream `main()` called `editor.apply_docid_edit(...)` with seven keyword
+arguments and unpacked two values. No such method ever existed, so stage 3
+raised `AttributeError` as shipped and MOSE was unreachable.
+
+`util/pipeline.py::run()` replaced that call with an `apply_edit` callable, so
+each entry point now names its own stage 3: `DOME.py` calls `apply_dome_edit`,
+`MOSE.py` calls `apply_mose_edit`. **This changed DOME's behaviour.** It now
+reaches the additive update instead of crashing, and that path has never been
+executed. Treat the first DOME run as unvalidated, not as a known baseline.
+
+`notes/diagnostic-plan.md` still repeats the old wrong name when it says round
+chaining is just repeated calls. It has not been corrected.
+
+## Dead code
+
+`layer_keys_targets_worker` and `z_vector_worker` in `util/workers.py`, 364
+lines, are called by nothing. They were already unreferenced in the upstream
+DOME.py. The `--use_multiprocessing` flag is parsed and recorded in the saved
+run metadata (`util/persistence.py:90`), but no code branches on it, so setting
+it changes nothing except what the metadata claims happened. Kept rather than
+deleted, since removing upstream code is a research decision.
 
 ## Uncommitted upstream fixes
 
