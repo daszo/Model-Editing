@@ -26,7 +26,7 @@ import torch
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
 ME: str = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(ME, '..', 'DOME'))
+sys.path.insert(0, os.environ.get('DOME_DIR', os.path.join(ME, '..', 'DOME')))
 from dome.editor import build_requests, request_accuracy  # noqa: E402
 from dome.nethook import collect_outputs  # noqa: E402
 from dome.utils import load_docid_map, read_json, set_seed  # noqa: E402
