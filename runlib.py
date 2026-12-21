@@ -43,6 +43,10 @@ def now() -> str:
 
 def git_provenance(argv: List[str]) -> Dict[str, Any]:
     """Git SHA, dirty-tree fingerprint and the exact command."""
+    if os.environ.get("CODE_SHA"):  # code exported with `git archive` (no .git): the queue passes the commit
+        return {"git_sha": os.environ["CODE_SHA"], "dirty": False, "dirty_diff_md5": None,
+                "code_dir": str(REPO), "command": " ".join([sys.executable] + argv),
+                "host": socket.gethostname(), "time": now()}
     sha: str = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True,
                               text=True).stdout.strip()
     diff: str = subprocess.run(["git", "diff", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout
