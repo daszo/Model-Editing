@@ -14,6 +14,7 @@ Covariance C0 per layer: original model, cached in --cache_dir (computed once fo
     .venv/bin/python golden_blocks.py --run_dir runs/golden_blocks_t5large_100docs
 """
 import argparse
+import json
 import os
 import random
 import sys
@@ -26,6 +27,8 @@ import torch
 from dome_sequential import (DOME_DIR, ME, DOMEHyperParams, agg, apply_dome, build_docid_trie, build_requests,
                              compute_z, evaluate, get_covariance, get_module, load_docid_map, read_json,
                              request_accuracy, set_seed)
+from dome.nethook import collect_outputs
+from edit_vector_stats import dist
 from runlib import Run
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
@@ -106,7 +109,7 @@ def main() -> None:
     original: Dict[str, torch.Tensor] = {n: get_module(model, n).weight.detach().clone() for n in all_wo}
 
     run.phase('eval', note='unedited model')
-    base_old: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, old_q, args.old_beams, 32)
+    base_old: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, old_q, args.old_beams, 32 if args.old_beams <= 10 else 4)
     base_top1: Dict[str, str] = {r['qid']: r['top1'] for r in base_old}
     base_new: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, new_q, args.new_beams, 4)
     a_o: Dict[str, float] = agg(base_old, args.old_beams)
@@ -133,12 +136,32 @@ def main() -> None:
         ok: torch.Tensor
         zs, ok = compute_z(model, tok, reqs, hp, verbose=False)
         t_z: float = time.time() - t0
+        # edit vectors: delta = z - h at the block's last FFN output, and the share that arrives (as dome_sequential.py)
+        out_name: str = hp.module_tmp.format(w[-1])
+        r_texts: List[str] = [x['text'] for x in reqs]
+        r_prefixes: List[List[int]] = [x['prefix'] for x in reqs]
+        h_pre: torch.Tensor = collect_outputs(model, tok, r_texts, r_prefixes, [out_name], 32, 64)[out_name].float().cpu()
+        t_vec: float = time.time() - t0 - t_z
         apply_dome(model, tok, reqs, zs, {n: cov_all[n] for n in names}, hp, verbose=False)
-        t_edit: float = time.time() - t0
+        t_edit: float = time.time() - t0 - t_vec
+        h_post: torch.Tensor = collect_outputs(model, tok, r_texts, r_prefixes, [out_name], 32, 64)[out_name].float().cpu()
+        delta: torch.Tensor = zs.float().cpu() - h_pre
+        moved: torch.Tensor = h_post - h_pre
+        d_norm: torch.Tensor = delta.norm(dim=-1)
+        ev: Dict[str, Any] = {'delta_norm': dist(d_norm), 'h_norm': dist(h_pre.norm(dim=-1)),
+                              'delta_over_h': dist(d_norm / h_pre.norm(dim=-1)), 'moved_norm': dist(moved.norm(dim=-1)),
+                              'realised': dist((moved * delta).sum(-1) / d_norm.pow(2)),
+                              'cosine_moved_delta': dist(torch.cosine_similarity(moved, delta, dim=-1)),
+                              'reached_target': ok.float().mean().item()}
+        ev_dir: str = os.path.join(args.run_dir, 'edit_vectors')
+        os.makedirs(ev_dir, exist_ok=True)
+        with open(os.path.join(ev_dir, f'L{w[0]:02d}-{w[-1]:02d}.json'), 'w') as f:
+            json.dump({'layers': w, 'n_requests': len(reqs), **ev}, f, indent=2)
+        del h_pre, h_post, moved, delta
         upd: Dict[str, float] = {n: (get_module(model, n).weight - original[n]).norm().item() for n in names}
         acc: float = request_accuracy(model, tok, reqs)
         new_rows: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, new_q, args.new_beams, 4)
-        old_rows: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, old_q, args.old_beams, 32)
+        old_rows: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, old_q, args.old_beams, 32 if args.old_beams <= 10 else 4)
         x: Dict[str, Any]
         for x in old_rows:
             x['agree_base'] = float(x['top1'] == base_top1[x['qid']])
@@ -152,11 +175,16 @@ def main() -> None:
         run.metric(**base_m, split='edit', metric='z_reached_target', value=ok.float().mean().item(), n=len(reqs))
         run.metric(**base_m, split='cost', metric='z_seconds', value=t_z, n=len(reqs))
         run.metric(**base_m, split='cost', metric='edit_seconds', value=t_edit, n=len(reqs))
+        run.metric(**base_m, split='cost', metric='edit_vector_seconds', value=t_vec, n=len(reqs))
+        k: str
+        for k in ('delta_norm', 'delta_over_h', 'realised', 'cosine_moved_delta', 'moved_norm', 'h_norm'):
+            run.metric(**base_m, split='edit_vector', metric=f'{k}_mean', value=ev[k]['mean'], n=len(reqs))
+            run.metric(**base_m, split='edit_vector', metric=f'{k}_p50', value=ev[k]['p50'], n=len(reqs))
         run.layers([{**base_m, 'layer': int(n.split('.')[2]), 'module': n, 'update_norm': v} for n, v in upd.items()])
         run.items([{**r, **base_m, 'beams': args.new_beams} for r in new_rows])
         log(f'{cfg}: request acc {acc:.3f} | new R@1 {a_n["R@1"]:.3f} R@10 {a_n["R@10"]:.3f} (n={len(new_rows)}) | '
             f'old R@1 {a_o["R@1"]:.3f} R@10 {a_o["R@10"]:.3f} agree_base {a_o["agree_base"]:.3f} | '
-            f'edit {t_edit:.0f}s (z {t_z:.0f}s), total {time.time() - t0:.0f}s')
+            f'|delta| {ev["delta_norm"]["mean"]:.0f}, realised {ev["realised"]["mean"]:.3f} | edit {t_edit:.0f}s (z {t_z:.0f}s), total {time.time() - t0:.0f}s')
         n: str
         with torch.no_grad():
             for n in all_wo:

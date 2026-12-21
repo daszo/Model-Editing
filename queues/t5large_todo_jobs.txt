@@ -2,6 +2,8 @@
 # 1. 100-beam rescoring of the intermediate rounds (1-9) of B and high to low
 dome_seq_t5large_10x100_blocks_B_100beams     rescore dome_seq_t5large_10x100_blocks_B
 dome_seq_t5large_10x100_blocks_down_100beams  rescore dome_seq_t5large_10x100_blocks_down
+# 1b. golden blocks redone with old docs at 100 beams (1,000 dev1 queries, as before) + edit vector sizes per block
+golden_blocks_t5large_100docs_old100beams  golden 
 # 2. option C (3-7 / 6-10) and option A (3-7 / 8-12), alternating, seed 0
 dome_seq_t5large_10x100_blocks_C  seq_run --refresh_cov --eval_beams 100 --save_round_weights --layer_starts 3 6
 dome_seq_t5large_10x100_blocks_A  seq_run --refresh_cov --eval_beams 100 --save_round_weights --layer_starts 3 8

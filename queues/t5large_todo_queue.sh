@@ -9,7 +9,7 @@ M=/home/ubuntu/projects/GR/model_editing
 export DOME_DIR=/home/ubuntu/projects/GR/DOME PYTHONUNBUFFERED=1
 PY=$M/.venv/bin/python; L=$M/data/output/t5-large-release; D=$M/data/nq320k_release; C=$M/runs/dome_upstream_t5large_common
 Q=$M/runs/t5large_todo_queue.log; DONE=$M/runs/t5large_todo_queue.done; JOBS=$W/queues/t5large_todo_jobs.txt
-exec 9>$M/runs/t5large_todo_queue.lock; flock -n 9 || { echo "already running"; exit 1; }
+exec 9>$M/runs/t5large_todo_queue.lock; echo "waiting for queue lock $(date -Iseconds)" >> $M/runs/t5large_todo_queue.log; flock 9  # waits for an older queue to finish
 touch $DONE
 
 seq_run() {  # name, extra args...
@@ -20,6 +20,10 @@ rescore() {  # name, src run
   rm -rf "$M/runs/$1"; mkdir -p "$M/runs/$1/logs"
   $PY eval_saved_rounds.py --src_run "$M/runs/$2" --run_dir "$M/runs/$1" --rounds 1 2 3 4 5 6 7 8 9 \
       > "$M/runs/$1/logs/main.log" 2>&1; }
+golden() {  # name: all 20 five-layer blocks, 100 proxy docs, old docs at 100 beams
+  rm -rf "$M/runs/$1"; mkdir -p "$M/runs/$1/logs"
+  $PY golden_blocks.py --run_dir "$M/runs/$1" --model_path $L --data_dir $D --hparams $C/hp_L14-18.json \
+      --cache_dir $C/stats --old_beams 100 > "$M/runs/$1/logs/main.log" 2>&1; }
 oneshot() {  # name, seed: upstream run_dome.py + evaluate.py (100 beams) + edit vector sizes, layers 14-18, 1,000 docs
   local R=$M/runs/$1 E=$M/runs/$1/edit_L14-18; rm -rf "$R"; mkdir -p "$R/logs"
   ( cd $DOME_DIR && echo "DOME git: $(git rev-parse HEAD) seed=$2" &&
