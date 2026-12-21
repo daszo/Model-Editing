@@ -1,0 +1,23 @@
+# name  function  args            (edit freely; pending jobs run top to bottom; done ones are skipped)
+# 1. 100-beam rescoring of the intermediate rounds (1-9) of B and high to low
+dome_seq_t5large_10x100_blocks_B_100beams     rescore dome_seq_t5large_10x100_blocks_B
+dome_seq_t5large_10x100_blocks_down_100beams  rescore dome_seq_t5large_10x100_blocks_down
+# 2. option C (3-7 / 6-10) and option A (3-7 / 8-12), alternating, seed 0
+dome_seq_t5large_10x100_blocks_C  seq_run --refresh_cov --eval_beams 100 --save_round_weights --layer_starts 3 6
+dome_seq_t5large_10x100_blocks_A  seq_run --refresh_cov --eval_beams 100 --save_round_weights --layer_starts 3 8
+# 3. MOSE rotation on the upstream DOME pipeline, fixed 14-18 + covariance refresh (where DOME collapsed), lambda = 1 x 300
+mose_seq_t5large_10x100_refreshcov  seq_run --refresh_cov --eval_beams 100 --save_round_weights --update mose --preserve_lambda 1
+# 4. edit vector sizes for the older runs: deterministic replay, no scoring, update norms checked against the original
+dome_seq_t5large_10x100_editvec_replay            seq_run --no_eval --compare_layers /home/ubuntu/projects/GR/model_editing/runs/dome_seq_t5large_10x100/layers.jsonl
+dome_seq_t5large_10x100_refreshcov_editvec_replay seq_run --no_eval --refresh_cov --compare_layers /home/ubuntu/projects/GR/model_editing/runs/dome_seq_t5large_10x100_refreshcov/layers.jsonl
+dome_seq_t5large_10x100_relocate_editvec_replay   seq_run --no_eval --refresh_cov --relocate_layers --compare_layers /home/ubuntu/projects/GR/model_editing/runs/dome_seq_t5large_10x100_relocate/layers.jsonl
+dome_seq_t5large_10x100_blocks_up_editvec_replay  seq_run --no_eval --refresh_cov --layer_starts 4 5 6 7 8 9 10 11 12 13 --compare_layers /home/ubuntu/projects/GR/model_editing/runs/dome_seq_t5large_10x100_blocks_up/layers.jsonl
+# 5. more seeds (1, 2) for the main 1,000-doc comparison
+dome_upstream_t5large_1000docs_seed1  oneshot 1
+dome_seq_t5large_10x100_refreshcov_seed1  seq_run --refresh_cov --eval_beams 100 --save_round_weights --seed 1
+dome_seq_t5large_10x100_blocks_B_seed1    seq_run --refresh_cov --eval_beams 100 --save_round_weights --seed 1 --layer_starts 2 7 12
+dome_seq_t5large_10x100_blocks_down_seed1 seq_run --refresh_cov --eval_beams 100 --save_round_weights --seed 1 --layer_starts 13 12 11 10 9 8 7 6 5 4
+dome_upstream_t5large_1000docs_seed2  oneshot 2
+dome_seq_t5large_10x100_refreshcov_seed2  seq_run --refresh_cov --eval_beams 100 --save_round_weights --seed 2
+dome_seq_t5large_10x100_blocks_B_seed2    seq_run --refresh_cov --eval_beams 100 --save_round_weights --seed 2 --layer_starts 2 7 12
+dome_seq_t5large_10x100_blocks_down_seed2 seq_run --refresh_cov --eval_beams 100 --save_round_weights --seed 2 --layer_starts 13 12 11 10 9 8 7 6 5 4

@@ -33,7 +33,7 @@ import torch
 import torch.nn.functional as F
 
 ME: str = os.path.dirname(os.path.abspath(__file__))
-DOME_DIR: str = os.path.join(ME, '..', 'DOME')
+DOME_DIR: str = os.environ.get('DOME_DIR', os.path.join(ME, '..', 'DOME'))
 sys.path.insert(0, ME)
 sys.path.insert(0, DOME_DIR)
 sys.path.insert(0, os.path.join(DOME_DIR, 'scripts'))
@@ -48,6 +48,7 @@ from dome.utils import build_docid_trie, docid_to_str, load_docid_map, read_json
 from dome.nethook import collect_outputs  # noqa: E402
 from locate_layers import make_samples, target_prob  # noqa: E402
 from edit_vector_stats import dist  # noqa: E402
+from mose_upstream import apply_mose  # noqa: E402
 
 
 def mean(xs: List[float]) -> float:
@@ -174,6 +175,15 @@ def main() -> None:
     p.add_argument('--refresh_cov', action='store_true',
                    help='recompute C0 on the current edited model before every round after the first')
     p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--update', choices=['dome', 'mose'], default='dome',
+                   help="stage (c): upstream DOME's additive update, or MOSE's rotation (mose_upstream.py)")
+    p.add_argument('--preserve_lambda', type=float, default=1.0,
+                   help='MOSE only: weight of the preserved keys = preserve_lambda * mom2_update_weight')
+    p.add_argument('--no_eval', action='store_true',
+                   help='replay: skip all retrieval scoring (round 0, per round, final); still records edit vectors, '
+                        'weight update sizes and request accuracy')
+    p.add_argument('--compare_layers', default=None,
+                   help="replay check: a finished run's layers.jsonl; logs this run's update norms against it")
     args: argparse.Namespace = p.parse_args()
 
     set_seed(args.seed)
@@ -220,10 +230,18 @@ def main() -> None:
         f'held_new queries over all rounds: {len(held_new_all)}; init sample {len(init_s)}')
     eb: int = args.eval_beams
     ebs: int = 32 if eb <= 10 else 4
-    axes: Dict[str, Any] = {'method': 'dome_additive', 'layers': hp.layers, 'batch_size': args.docs_per_round,
+    axes: Dict[str, Any] = {'method': 'dome_additive' if args.update == 'dome' else 'mose_rotation', 'layers': hp.layers, 'batch_size': args.docs_per_round,
                             'lambda': hp.mom2_update_weight, 'seed': args.seed, 'selector': 'patching',
                             'cov': 'refresh' if args.refresh_cov else 'original',
                             'relocate': bool(args.relocate_layers), 'layer_starts': args.layer_starts}
+    if args.update == 'mose':
+        axes['preserve_lambda'] = args.preserve_lambda
+    ref_norms: Dict[Tuple[int, str], float] = {}
+    if args.compare_layers:
+        with open(args.compare_layers) as f:
+            for line in f:
+                x: Dict[str, Any] = json.loads(line)
+                ref_norms[(int(x['round']), x['module'])] = float(x['update_norm'])
     assert not (args.relocate_layers and args.layer_starts), 'use --relocate_layers or --layer_starts, not both'
     loc_samples: List[Dict[str, Any]] = []
     if args.relocate_layers:
@@ -241,15 +259,17 @@ def main() -> None:
     cov: Dict[str, torch.Tensor] = get_covariance(model, tok, cov_pairs, docid_map, wo_names, hp, args.cache_dir)
 
     # round 0: unedited model
-    run.phase('eval', note='round 0 (no edit)')
-    base_rows: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, init_s, eb, ebs)
-    base_top1: Dict[str, str] = {r['qid']: r['top1'] for r in base_rows}
-    base_new: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, held_new_all, eb, ebs)
-    for split, rows in (('init', base_rows), ('held_new', base_new)):
-        for k, v in agg(rows, eb).items():
-            run.metric(**axes, config='round000', round=0, split=split, metric=k, value=v, n=len(rows), beams=eb)
-        run.items([{**r, **axes, 'round': 0, 'beams': eb} for r in rows])
-    log(f'round 0: init {agg(base_rows, eb)}  held_new(all rounds) {agg(base_new, eb)}')
+    base_top1: Dict[str, str] = {}
+    if not args.no_eval:
+        run.phase('eval', note='round 0 (no edit)')
+        base_rows: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, init_s, eb, ebs)
+        base_top1 = {r['qid']: r['top1'] for r in base_rows}
+        base_new: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, held_new_all, eb, ebs)
+        for split, rows in (('init', base_rows), ('held_new', base_new)):
+            for k, v in agg(rows, eb).items():
+                run.metric(**axes, config='round000', round=0, split=split, metric=k, value=v, n=len(rows), beams=eb)
+            run.items([{**r, **axes, 'round': 0, 'beams': eb} for r in rows])
+        log(f'round 0: init {agg(base_rows, eb)}  held_new(all rounds) {agg(base_new, eb)}')
 
     all_reqs: List[List[Dict[str, Any]]] = []
     t_start: float = time.time()
@@ -316,7 +336,11 @@ def main() -> None:
         t_vec: float = time.time() - tv
         before: Dict[str, torch.Tensor] = {n: get_module(model, n).weight.detach().clone() for n in wo_names}
         run.phase('edit', done=r - 1, total=args.rounds, note=f'round {r}: weight update · ETA {eta}')
-        apply_dome(model, tok, reqs, zs, cov, hp, verbose=False)
+        mose_info: List[Dict[str, float]] = []
+        if args.update == 'mose':
+            mose_info = apply_mose(model, tok, reqs, zs, cov, hp, preserve_lambda=args.preserve_lambda, verbose=True)
+        else:
+            apply_dome(model, tok, reqs, zs, cov, hp, verbose=False)
         t_edit: float = time.time() - t0 - t_cov - t_loc - t_vec
         h_post: torch.Tensor = collect_outputs(model, tok, r_texts, r_prefixes, [out_name], 32, 64)[out_name].float().cpu()
         moved: torch.Tensor = h_post - h_pre
@@ -337,23 +361,61 @@ def main() -> None:
             f'| |delta|/|h| {ev["delta_over_h"]["mean"]:.2f} | realised {ev["realised"]["mean"]:.3f} '
             f'| reached target {ev["reached_target"]:.3f}')
         del h_pre, h_post, moved, delta
-        run.layers([{**axes, 'round': r, 'layer': int(n.split('.')[2]), 'module': n,
-                     'rel_weight_change': ((get_module(model, n).weight - before[n]).norm()
-                                           / before[n].norm()).item(),
-                     'update_norm': (get_module(model, n).weight - before[n]).norm().item()} for n in wo_names])
+        layer_rows: List[Dict[str, Any]] = [
+            {**axes, 'round': r, 'layer': int(n.split('.')[2]), 'module': n,
+             'rel_weight_change': ((get_module(model, n).weight - before[n]).norm() / before[n].norm()).item(),
+             'update_norm': (get_module(model, n).weight - before[n]).norm().item()} for n in wo_names]
+        mi: Dict[str, float]
+        for mi in mose_info:
+            next(x for x in layer_rows if x['layer'] == int(mi['layer'])).update(
+                {f'mose_{k}': v for k, v in mi.items() if k != 'layer'})
+        run.layers(layer_rows)
+        if ref_norms:
+            diffs: List[str] = []
+            x2: Dict[str, Any]
+            for x2 in layer_rows:
+                ref: Optional[float] = ref_norms.get((r, x2['module']))
+                diffs.append(f"{x2['layer']}: {x2['update_norm']:.1f} vs {ref if ref is None else round(ref, 1)}")
+            rel: List[float] = [abs(x2['update_norm'] / ref_norms[(r, x2['module'])] - 1) for x2 in layer_rows
+                                if (r, x2['module']) in ref_norms]
+            log(f'round {r}: REPLAY CHECK update norm (this vs source) {"; ".join(diffs)} | '
+                f'max rel diff {max(rel) if rel else float("nan"):.2e}')
+            run.metric(**axes, config=f'round{r:03d}', round=r, beams=eb, split='replay_check',
+                       metric='max_rel_update_norm_diff', value=max(rel) if rel else float('nan'), n=len(rel))
+            if r == 1 and (not rel or max(rel) > 0.01):
+                raise SystemExit('REPLAY CHECK FAILED: round 1 does not reproduce the source run (>1% update norm)')
         del before
         acc_now: float = request_accuracy(model, tok, reqs)
         all_reqs.append(random.Random(args.seed).sample(reqs, min(args.retention_sample, len(reqs))))
         ret: Dict[int, float] = {s + 1: request_accuracy(model, tok, all_reqs[s]) for s in range(r - 1)}
 
+        cfg: str = f'round{r:03d}'
+        base_m: Dict[str, Any] = {**axes, 'config': cfg, 'round': r, 'beams': eb}
+        if args.no_eval:
+            run.metric(**base_m, split='edit', metric='request_acc', value=acc_now, n=len(reqs))
+            for s, v in ret.items():
+                run.metric(**base_m, split=f'edit_b{s:03d}', metric='request_acc', value=v, n=len(all_reqs[s - 1]))
+            for k in ('delta_norm', 'delta_over_h', 'realised', 'cosine_moved_delta', 'moved_norm', 'h_norm'):
+                run.metric(**base_m, split='edit_vector', metric=f'{k}_mean', value=ev[k]['mean'], n=len(reqs))
+                run.metric(**base_m, split='edit_vector', metric=f'{k}_p50', value=ev[k]['p50'], n=len(reqs))
+            run.metric(**base_m, split='edit_vector', metric='reached_target', value=ev['reached_target'], n=len(reqs))
+            log(f'ROUND {r}/{args.rounds} (no eval): layers {hp.layers}, {len(reqs)} requests, '
+                f'round total {time.time() - t0:.0f}s | req acc now {acc_now:.3f}, earlier rounds '
+                f'{mean(list(ret.values())) if ret else float("nan"):.3f}')
+            run.headline(f'round {r}/{args.rounds} (replay, no eval): |delta| {ev["delta_norm"]["mean"]:.0f}, '
+                         f'realised {ev["realised"]["mean"]:.3f}')
+            if args.save_round_weights:
+                wdir0: str = os.path.join(args.run_dir, 'round_weights')
+                os.makedirs(wdir0, exist_ok=True)
+                torch.save({n: get_module(model, n).weight.detach().cpu() for n in edited_ever},
+                           os.path.join(wdir0, f'round{r:03d}.pt'))
+            continue
         run.phase('eval', done=r - 1, total=args.rounds, note=f'round {r}: eval · ETA {eta}')
         init_rows: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, init_s, eb, ebs)
         for x in init_rows:
             x['agree_base'] = float(x['top1'] == base_top1[x['qid']])
         so_far: List[Dict[str, Any]] = [x for x in held_new_all if x['doc_round'] <= r]
         new_rows: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, so_far, eb, ebs)
-        cfg: str = f'round{r:03d}'
-        base_m: Dict[str, Any] = {**axes, 'config': cfg, 'round': r, 'beams': eb}
         for k, v in agg(init_rows, eb).items():
             run.metric(**base_m, split='init', metric=k, value=v, n=len(init_rows))
         for k, v in agg(new_rows, eb).items():
@@ -396,6 +458,11 @@ def main() -> None:
             f'newest batch R@10 {newest["R@10"]:.3f} (n={newest["n"]})')
         run.headline(f'round {r}/{args.rounds}: init R@10 {a_i["R@10"]:.3f}, held_new R@10 {a_n["R@10"]:.3f}')
 
+    if args.no_eval:
+        run.headline(f'replay done ({args.rounds} rounds, no eval)')
+        run.finish()
+        log('finished (no eval)')
+        return
     # final: full test sets at upstream's beam width
     fb: int = args.final_beams
     run.phase('final_eval', note=f'full dev1 + all held_new, {fb} beams')
