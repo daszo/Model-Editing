@@ -26,3 +26,8 @@ dome_seq_t5large_10x100_blocks_down_seed2 seq_run --refresh_cov --eval_beams 100
 # 6. (2026-12-25) one-shot 1,000 docs with the new DOME commit e8e8481 and its configs/dome_1000.json (layers 0-18,
 #    update_scale 1.75, mom2_update_weight 7000), scored on our dev2 queries; times the whole edit incl. covariance
 dome_e8e8481_t5large_1000docs_cfg1000  oneshot_new dome_1000.json
+# 7. (2026-12-25) MOSE with the new config's layers 0-18 (+ update_scale), one-shot; per-layer vector sizes and time
+mose_cfg1000_t5large_100docs            mose_new 100 none
+mose_cfg1000_scale_t5large_100docs      mose_new 100 scale
+mose_cfg1000_translate_t5large_100docs  mose_new 100 translate
+mose_cfg1000_t5large_1000docs           mose_new 1000 none

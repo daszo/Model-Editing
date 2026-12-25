@@ -15,6 +15,14 @@ preserve_lambda * mom2_update_weight. The MOSE expression is MOSE.py `_compute_m
 substituted (M = lam W0 C W0^T + V K^T W0^T), so lam has the same meaning as there and as DOME's
 mom2_update_weight (C is a mean, K K^T a sum over the requests).
 
+`update_scale` (DOME e8e8481 and later; 1.0 when the hparams have none) multiplies each layer's residual share as in
+upstream's apply_dome. `post` adds a step after the rotation P = R W0, for targets a rotation cannot reach:
+    'scale'     W = diag(d) P, d per output dimension in closed form, preserving the ORIGINAL outputs:
+                min_d |diag(d) P K - V|^2 + lam |diag(d) P - W0|_C^2
+    'translate' W = P + D, the additive closed form on what the rotation left, preserving the ROTATED outputs:
+                min_D |(P + D) K - V|^2 + lam |D|_C^2  ->  D = (V K^T - P K K^T)(lam C + K K^T)^-1
+                (anchored at P on purpose: anchored at W0 the minimiser is DOME's own update, rotation undone)
+
 A rotation keeps |W k| fixed for every key, so a target W0 k + r is only reachable if |W0 k + r| = |W0 k|.
 `len_ratio` = |W0 k + r| / |W0 k| per request measures how far the targets are from that (1 = reachable).
 """
@@ -72,12 +80,14 @@ def _mose_layer_stats(model: Any, tokenizer: Any, requests: List[Dict[str, Any]]
 @torch.no_grad()
 def apply_mose(model: Any, tokenizer: Any, requests: List[Dict[str, Any]], zs: torch.Tensor,
                cov: Dict[str, torch.Tensor], hparams: Any, preserve_lambda: float = 1.0, svd_reg: float = 0.0,
-               max_len: int = 32, verbose: bool = True) -> List[Dict[str, float]]:
+               max_len: int = 32, verbose: bool = True, post: str = 'none') -> List[Dict[str, float]]:
     """Edit the model in place, same arguments and layer order as upstream `apply_dome`.
     Returns one stats dict per edited layer."""
     device: Any = next(model.parameters()).device
     out_name: str = hparams.module_tmp.format(hparams.layers[-1])
     lam: float = float(preserve_lambda) * float(hparams.mom2_update_weight)
+    u_scale: float = float(getattr(hparams, 'update_scale', 1.0))
+    assert post in ('none', 'scale', 'translate'), post
     info: List[Dict[str, float]] = []
     i: int
     layer: int
@@ -88,7 +98,7 @@ def apply_mose(model: Any, tokenizer: Any, requests: List[Dict[str, Any]], zs: t
         RKt: torch.Tensor
         st: Dict[str, float]
         KKt, RKt, st = _mose_layer_stats(model, tokenizer, requests, zs, wo_name, out_name,
-                                         1.0 / (len(hparams.layers) - i), max_len, hparams.key_batch_size)
+                                         u_scale / (len(hparams.layers) - i), max_len, hparams.key_batch_size)
         W0: torch.Tensor = wo.weight.double()  # (d_model, d_ff)
         A: torch.Tensor = lam * cov[wo_name].to(device).double() + KKt
         M: torch.Tensor = W0 @ A @ W0.T + RKt @ W0.T  # (d_model, d_model)
@@ -100,15 +110,35 @@ def apply_mose(model: Any, tokenizer: Any, requests: List[Dict[str, Any]], zs: t
         U, S, Vh = torch.linalg.svd(M)
         Rot: torch.Tensor = U @ Vh
         W1: torch.Tensor = Rot @ W0
+        C: torch.Tensor = cov[wo_name].to(device).double()
+        extra: Dict[str, float] = {}
+        if post == 'scale':
+            PK: torch.Tensor = W1 @ KKt  # P K K^T
+            PC: torch.Tensor = W1 @ C
+            num: torch.Tensor = (PK * W0).sum(1) + (W1 * RKt).sum(1) + lam * (PC * W0).sum(1)
+            den: torch.Tensor = (PK * W1).sum(1) + lam * (PC * W1).sum(1)
+            dvec: torch.Tensor = num / den.clamp_min(1e-12)
+            W1 = dvec.unsqueeze(1) * W1
+            extra = {'scale_mean': dvec.mean().item(), 'scale_min': dvec.min().item(), 'scale_max': dvec.max().item()}
+            del PK, PC
+        elif post == 'translate':
+            Bm: torch.Tensor = (W0 - W1) @ KKt + RKt  # V K^T - P K K^T, with V = W0 K + R
+            Am: torch.Tensor = A.clone()
+            Am.diagonal().add_(hparams.ridge)
+            Dm: torch.Tensor = torch.linalg.solve(Am, Bm.T).T
+            extra = {'translate_norm': Dm.norm().item(), 'rotation_norm': (W1 - W0).norm().item()}
+            W1 = W1 + Dm
+            del Bm, Am, Dm
         eye: torch.Tensor = torch.eye(Rot.size(0), device=device, dtype=Rot.dtype)
         upd: torch.Tensor = W1 - W0
         wo.weight.copy_(W1.to(wo.weight.dtype))
         st.update({'layer': float(layer), 'lambda': lam, 'rot_minus_I': torch.linalg.matrix_norm(Rot - eye).item(),
                    'update_norm': upd.norm().item(), 'rel_weight_change': (upd.norm() / W0.norm()).item(),
-                   'det_sign': torch.sign(torch.linalg.det(Rot)).item(), 'min_singular_M': S[-1].item()})
+                   'det_sign': torch.sign(torch.linalg.det(Rot)).item(), 'min_singular_M': S[-1].item(), **extra})
         info.append(st)
         if verbose:
             print(f"layer {layer}: |resid| {st['resid_mean']:.3f} |upd| {st['update_norm']:.3f} "
                   f"|R-I| {st['rot_minus_I']:.4f} len_ratio {st['len_ratio_mean']:.3f} "
-                  f"(off >5%: {st['frac_len_off_5pct']:.2f})")
+                  f"(off >5%: {st['frac_len_off_5pct']:.2f})"
+                  + ''.join(f" {k} {v:.4g}" for k, v in extra.items()))
     return info

@@ -175,6 +175,8 @@ def main() -> None:
     p.add_argument('--refresh_cov', action='store_true',
                    help='recompute C0 on the current edited model before every round after the first')
     p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--mose_post', choices=['none', 'scale', 'translate'], default='none',
+                   help='MOSE only: step after the rotation (mose_upstream.py): per-dimension scale or additive translate')
     p.add_argument('--update', choices=['dome', 'mose'], default='dome',
                    help="stage (c): upstream DOME's additive update, or MOSE's rotation (mose_upstream.py)")
     p.add_argument('--preserve_lambda', type=float, default=1.0,
@@ -239,6 +241,7 @@ def main() -> None:
                             'relocate': bool(args.relocate_layers), 'layer_starts': args.layer_starts}
     if args.update == 'mose':
         axes['preserve_lambda'] = args.preserve_lambda
+        axes['mose_post'] = args.mose_post
     if hasattr(hp, 'update_scale'):  # DOME e8e8481 and later
         axes['update_scale'] = hp.update_scale
     ref_norms: Dict[Tuple[int, str], float] = {}
@@ -348,7 +351,8 @@ def main() -> None:
         run.phase('edit', done=r - 1, total=args.rounds, note=f'round {r}: weight update · ETA {eta}')
         mose_info: List[Dict[str, float]] = []
         if args.update == 'mose':
-            mose_info = apply_mose(model, tok, reqs, zs, cov, hp, preserve_lambda=args.preserve_lambda, verbose=True)
+            mose_info = apply_mose(model, tok, reqs, zs, cov, hp, preserve_lambda=args.preserve_lambda, verbose=True,
+                                   post=args.mose_post)
         else:
             apply_dome(model, tok, reqs, zs, cov, hp, verbose=args.log_update)
         t_edit: float = time.time() - t0 - t_cov - t_loc - t_vec
