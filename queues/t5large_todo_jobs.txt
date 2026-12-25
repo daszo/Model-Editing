@@ -23,3 +23,6 @@ dome_upstream_t5large_1000docs_seed2  oneshot 2
 dome_seq_t5large_10x100_refreshcov_seed2  seq_run --refresh_cov --eval_beams 100 --save_round_weights --seed 2
 dome_seq_t5large_10x100_blocks_B_seed2    seq_run --refresh_cov --eval_beams 100 --save_round_weights --seed 2 --layer_starts 2 7 12
 dome_seq_t5large_10x100_blocks_down_seed2 seq_run --refresh_cov --eval_beams 100 --save_round_weights --seed 2 --layer_starts 13 12 11 10 9 8 7 6 5 4
+# 6. (2026-12-25) one-shot 1,000 docs with the new DOME commit e8e8481 and its configs/dome_1000.json (layers 0-18,
+#    update_scale 1.75, mom2_update_weight 7000), scored on our dev2 queries; times the whole edit incl. covariance
+dome_e8e8481_t5large_1000docs_cfg1000  oneshot_new dome_1000.json

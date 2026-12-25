@@ -182,6 +182,9 @@ def main() -> None:
     p.add_argument('--no_eval', action='store_true',
                    help='replay: skip all retrieval scoring (round 0, per round, final); still records edit vectors, '
                         'weight update sizes and request accuracy')
+    p.add_argument('--dome_sha', default=os.environ.get('DOME_SHA', ''),
+                   help='DOME commit when DOME_DIR is a git-archive export (no .git)')
+    p.add_argument('--log_update', action='store_true', help="print stage (c)'s own per-layer log (verbose=True)")
     p.add_argument('--compare_layers', default=None,
                    help="replay check: a finished run's layers.jsonl; logs this run's update norms against it")
     args: argparse.Namespace = p.parse_args()
@@ -192,7 +195,7 @@ def main() -> None:
                                   f'(t5-base, NQ320k): does it keep earlier rounds and old docs?',
                          logs=['logs/main.log'])
     log: Callable[..., None] = lambda *a: print(time.strftime('[%H:%M:%S]'), *a, flush=True)  # noqa: E731
-    log(f'DOME git: {os.popen(f"git -C {DOME_DIR} rev-parse HEAD").read().strip()}')
+    log(f'DOME git: {args.dome_sha or os.popen(f"git -C {DOME_DIR} rev-parse HEAD").read().strip()} ({DOME_DIR})')
 
     hp: DOMEHyperParams = DOMEHyperParams.from_json(args.hparams)
     tok: Any = AutoTokenizer.from_pretrained(args.model_path)
@@ -236,6 +239,8 @@ def main() -> None:
                             'relocate': bool(args.relocate_layers), 'layer_starts': args.layer_starts}
     if args.update == 'mose':
         axes['preserve_lambda'] = args.preserve_lambda
+    if hasattr(hp, 'update_scale'):  # DOME e8e8481 and later
+        axes['update_scale'] = hp.update_scale
     ref_norms: Dict[Tuple[int, str], float] = {}
     if args.compare_layers:
         with open(args.compare_layers) as f:
@@ -256,7 +261,12 @@ def main() -> None:
     wo_names: List[str] = [hp.module_tmp.format(l) + '.wo' for l in hp.layers]
     cov_pairs: List[List[Any]] = read_json(os.path.join(d, 'train1.json'))
     random.Random(args.seed).shuffle(cov_pairs)
+    tc0: float = time.time()
     cov: Dict[str, torch.Tensor] = get_covariance(model, tok, cov_pairs, docid_map, wo_names, hp, args.cache_dir)
+    t_cov0: float = time.time() - tc0
+    log(f'covariance for {len(wo_names)} layers ready in {t_cov0:.0f}s (0 = cached)')
+    run.metric(**axes, config='round000', round=0, split='cost', metric='cov0_seconds', value=t_cov0,
+               n=hp.mom2_n_samples, beams=args.eval_beams)
 
     # round 0: unedited model
     base_top1: Dict[str, str] = {}
@@ -340,7 +350,7 @@ def main() -> None:
         if args.update == 'mose':
             mose_info = apply_mose(model, tok, reqs, zs, cov, hp, preserve_lambda=args.preserve_lambda, verbose=True)
         else:
-            apply_dome(model, tok, reqs, zs, cov, hp, verbose=False)
+            apply_dome(model, tok, reqs, zs, cov, hp, verbose=args.log_update)
         t_edit: float = time.time() - t0 - t_cov - t_loc - t_vec
         h_post: torch.Tensor = collect_outputs(model, tok, r_texts, r_prefixes, [out_name], 32, 64)[out_name].float().cpu()
         moved: torch.Tensor = h_post - h_pre

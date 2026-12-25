@@ -24,6 +24,13 @@ golden() {  # name: all 20 five-layer blocks, 100 proxy docs, old docs at 100 be
   rm -rf "$M/runs/$1"; mkdir -p "$M/runs/$1/logs"
   $PY golden_blocks.py --run_dir "$M/runs/$1" --model_path $L --data_dir $D --hparams $C/hp_L14-18.json \
       --cache_dir $C/stats --old_beams 100 > "$M/runs/$1/logs/main.log" 2>&1; }
+oneshot_new() {  # name, config: one update of 1,000 dev2 docs (seed-0 pool positions 0-999, the sequential runs' docs)
+  # with DOME e8e8481 (update_scale, wider layer range) through dome_sequential.py; fresh covariance cache so the
+  # one-time covariance cost is timed; 100 beams; full dev1 + all dev2 queries of the edited docs.
+  local ND=$M/runs/dome_code_e8e8481; rm -rf "$M/runs/$1"; mkdir -p "$M/runs/$1/logs"
+  DOME_DIR=$ND DOME_SHA=e8e8481 $PY dome_sequential.py --run_dir "$M/runs/$1" --model_path $L --data_dir $D \
+      --hparams $ND/configs/$2 --cache_dir "$M/runs/$1/stats" --sample_from dev2 --rounds 1 --docs_per_round 1000 \
+      --eval_beams 100 --log_update > "$M/runs/$1/logs/main.log" 2>&1; }
 oneshot() {  # name, seed: upstream run_dome.py + evaluate.py (100 beams) + edit vector sizes, layers 14-18, 1,000 docs
   local R=$M/runs/$1 E=$M/runs/$1/edit_L14-18; rm -rf "$R"; mkdir -p "$R/logs"
   ( cd $DOME_DIR && echo "DOME git: $(git rev-parse HEAD) seed=$2" &&
