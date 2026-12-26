@@ -33,3 +33,5 @@ mose_cfg1000_translate_t5large_100docs  mose_new 100 translate
 mose_cfg1000_t5large_1000docs           mose_new 1000 none
 # 8. (2026-12-26) MOSE + translate at 1,000 docs
 mose_cfg1000_translate_t5large_1000docs  mose_new 1000 translate
+# 9. (2026-12-26) MOSE + translate, 10 x 100 sequential, base DOME 100-doc settings (5f6d2bc, 14-18, lambda 300), cov refresh
+mose_translate_seq_t5large_10x100_refreshcov  seq_run --refresh_cov --eval_beams 100 --save_round_weights --update mose --preserve_lambda 1 --mose_post translate
