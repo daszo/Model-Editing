@@ -31,3 +31,5 @@ mose_cfg1000_t5large_100docs            mose_new 100 none
 mose_cfg1000_scale_t5large_100docs      mose_new 100 scale
 mose_cfg1000_translate_t5large_100docs  mose_new 100 translate
 mose_cfg1000_t5large_1000docs           mose_new 1000 none
+# 8. (2026-12-26) MOSE + translate at 1,000 docs
+mose_cfg1000_translate_t5large_1000docs  mose_new 1000 translate
