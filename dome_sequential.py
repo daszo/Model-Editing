@@ -187,6 +187,15 @@ def main() -> None:
     p.add_argument('--dome_sha', default=os.environ.get('DOME_SHA', ''),
                    help='DOME commit when DOME_DIR is a git-archive export (no .git)')
     p.add_argument('--log_update', action='store_true', help="print stage (c)'s own per-layer log (verbose=True)")
+    p.add_argument('--resume_from', default=None,
+                   help='continue a finished run: load its round_weights/round<R>.pt and edit rounds R+1 .. --rounds '
+                        '(same seed, docs per round, hparams and schedule; checked)')
+    p.add_argument('--then_all', action='store_true',
+                   help='with --sample_from dev2: after the first --resume_round rounds of the dev2 order, continue with '
+                        'all other new docs (remaining dev2 docs and docs without dev2 queries, shuffled together)')
+    p.add_argument('--save_every', type=int, default=1, help='with --save_round_weights: only every N rounds (+ last)')
+    p.add_argument('--stop_init_r1', type=float, default=-1.0,
+                   help='stop when old-doc R@1 (per-round sample) falls below this; a singular solve also stops the run')
     p.add_argument('--compare_layers', default=None,
                    help="replay check: a finished run's layers.jsonl; logs this run's update norms against it")
     args: argparse.Namespace = p.parse_args()
@@ -220,6 +229,25 @@ def main() -> None:
     pool: List[int] = sorted({int(x[1]) for x in dev2}) if args.sample_from == 'dev2' else \
         list(range(n_old, n_old + len(new_docs)))
     random.Random(args.seed).shuffle(pool)
+    src_cfg: Dict[str, Any] = {}
+    start_r: int = 1
+    if args.resume_from:
+        with open(os.path.join(args.resume_from, 'run.json')) as f:
+            src_cfg = json.load(f)['config']
+        k0: str
+        for k0 in ('seed', 'docs_per_round', 'sample_from', 'layer_starts', 'refresh_cov', 'update', 'data_dir',
+                   'model_path', 'pseudo_num'):
+            assert src_cfg.get(k0) == getattr(args, k0), f'--resume_from: {k0} differs ({src_cfg.get(k0)} vs {getattr(args, k0)})'
+        with open(src_cfg['hparams']) as f:
+            assert json.load(f) == json.load(open(args.hparams)), '--resume_from: hparams differ'
+        start_r = int(src_cfg['rounds']) + 1
+    if args.then_all:
+        assert args.sample_from == 'dev2'
+        head: List[int] = pool[:(start_r - 1) * args.docs_per_round]
+        used: set = set(head)
+        rest: List[int] = [g for g in range(n_old, n_old + len(new_docs)) if g not in used]
+        random.Random(args.seed + 7).shuffle(rest)
+        pool = head + rest
     need: int = args.rounds * args.docs_per_round
     assert need <= len(pool), f'{need} docs needed, pool has {len(pool)}'
     batches: List[List[int]] = [sorted(pool[r * args.docs_per_round:(r + 1) * args.docs_per_round])
@@ -284,10 +312,23 @@ def main() -> None:
             run.items([{**r, **axes, 'round': 0, 'beams': eb} for r in rows])
         log(f'round 0: init {agg(base_rows, eb)}  held_new(all rounds) {agg(base_new, eb)}')
 
-    all_reqs: List[List[Dict[str, Any]]] = []
+    if args.resume_from:  # after round 0 (base_top1 is from the unedited model)
+        src_w: Dict[str, torch.Tensor] = torch.load(os.path.join(args.resume_from, 'round_weights',
+                                                                f'round{start_r - 1:03d}.pt'))
+        nm: str
+        with torch.no_grad():
+            for nm in src_w:
+                get_module(model, nm).weight.copy_(src_w[nm].to(get_module(model, nm).weight.device))
+        edited_ever += [nm for nm in src_w if nm not in edited_ever]
+        log(f'resumed from {args.resume_from} after round {start_r - 1}: {len(src_w)} edited wo weights loaded')
+        hp.layers = []  # force the schedule to set layers (and covariance) in the first resumed round
+        del src_w
+    all_reqs: Dict[int, List[Dict[str, Any]]] = {}  # round -> retention sample of its requests
     t_start: float = time.time()
+    last_r: int = start_r - 1
+    broke: str = ''
     r: int
-    for r in range(1, args.rounds + 1):
+    for r in range(start_r, args.rounds + 1):
         t0: float = time.time()
         docs: List[int] = batches[r - 1]
         items: List[Tuple[str, int]] = []
@@ -295,8 +336,8 @@ def main() -> None:
         for g in docs:
             items.append((new_docs[g - n_old], g))
             items += [(x, g) for x in pseudo[g][:args.pseudo_num]]
-        done_frac: float = (r - 1) / args.rounds
-        eta: str = fmt_t((time.time() - t_start) / done_frac * (1 - done_frac)) if r > 1 else '?'
+        done_frac: float = (r - start_r) / (args.rounds - start_r + 1)
+        eta: str = fmt_t((time.time() - t_start) / done_frac * (1 - done_frac)) if r > start_r else '?'
         run.phase('edit', done=r - 1, total=args.rounds, note=f'round {r}: edit vectors · ETA {eta}')
         t_loc: float = 0.0
         new_layers: List[int] = hp.layers
@@ -315,7 +356,7 @@ def main() -> None:
             new_layers = list(range(st, st + window))
             log(f'round {r}: scheduled layers {new_layers} (was {hp.layers})')
         if args.relocate_layers or args.layer_starts:
-            if new_layers != hp.layers or r == 1:
+            if new_layers != hp.layers or r == start_r:
                 hp.layers = new_layers
                 axes['layers'] = new_layers
                 wo_names = [hp.module_tmp.format(l) + '.wo' for l in hp.layers]
@@ -354,7 +395,16 @@ def main() -> None:
             mose_info = apply_mose(model, tok, reqs, zs, cov, hp, preserve_lambda=args.preserve_lambda, verbose=True,
                                    post=args.mose_post)
         else:
-            apply_dome(model, tok, reqs, zs, cov, hp, verbose=args.log_update)
+            try:
+                apply_dome(model, tok, reqs, zs, cov, hp, verbose=args.log_update)
+            except torch._C._LinAlgError as e:  # singular system: the run has broken; restore this round's weights
+                with torch.no_grad():
+                    for n in wo_names:
+                        get_module(model, n).weight.copy_(before[n])
+                broke = f'round {r}: {e}'
+                log(f'BROKE in round {r} (weight update failed: {e}); weights restored to round {r - 1}')
+                run.headline(f'broke in round {r}: singular weight update')
+                break
         t_edit: float = time.time() - t0 - t_cov - t_loc - t_vec
         h_post: torch.Tensor = collect_outputs(model, tok, r_texts, r_prefixes, [out_name], 32, 64)[out_name].float().cpu()
         moved: torch.Tensor = h_post - h_pre
@@ -400,15 +450,15 @@ def main() -> None:
                 raise SystemExit('REPLAY CHECK FAILED: round 1 does not reproduce the source run (>1% update norm)')
         del before
         acc_now: float = request_accuracy(model, tok, reqs)
-        all_reqs.append(random.Random(args.seed).sample(reqs, min(args.retention_sample, len(reqs))))
-        ret: Dict[int, float] = {s + 1: request_accuracy(model, tok, all_reqs[s]) for s in range(r - 1)}
+        all_reqs[r] = random.Random(args.seed).sample(reqs, min(args.retention_sample, len(reqs)))
+        ret: Dict[int, float] = {s: request_accuracy(model, tok, all_reqs[s]) for s in sorted(all_reqs) if s < r}
 
         cfg: str = f'round{r:03d}'
         base_m: Dict[str, Any] = {**axes, 'config': cfg, 'round': r, 'beams': eb}
         if args.no_eval:
             run.metric(**base_m, split='edit', metric='request_acc', value=acc_now, n=len(reqs))
             for s, v in ret.items():
-                run.metric(**base_m, split=f'edit_b{s:03d}', metric='request_acc', value=v, n=len(all_reqs[s - 1]))
+                run.metric(**base_m, split=f'edit_b{s:03d}', metric='request_acc', value=v, n=len(all_reqs[s]))
             for k in ('delta_norm', 'delta_over_h', 'realised', 'cosine_moved_delta', 'moved_norm', 'h_norm'):
                 run.metric(**base_m, split='edit_vector', metric=f'{k}_mean', value=ev[k]['mean'], n=len(reqs))
                 run.metric(**base_m, split='edit_vector', metric=f'{k}_p50', value=ev[k]['p50'], n=len(reqs))
@@ -446,7 +496,7 @@ def main() -> None:
                            n=len(rows_s))
         run.metric(**base_m, split='edit', metric='request_acc', value=acc_now, n=len(reqs))
         for s, v in ret.items():
-            run.metric(**base_m, split=f'edit_b{s:03d}', metric='request_acc', value=v, n=len(all_reqs[s - 1]))
+            run.metric(**base_m, split=f'edit_b{s:03d}', metric='request_acc', value=v, n=len(all_reqs[s]))
         run.metric(**base_m, split='cost', metric='edit_seconds', value=t_edit, n=len(reqs))
         run.metric(**base_m, split='cost', metric='z_seconds', value=t_z, n=len(reqs))
         run.metric(**base_m, split='cost', metric='cov_seconds', value=t_cov, n=hp.mom2_n_samples)
@@ -455,7 +505,7 @@ def main() -> None:
             run.metric(**base_m, split='edit_vector', metric=f'{k}_mean', value=ev[k]['mean'], n=len(reqs))
             run.metric(**base_m, split='edit_vector', metric=f'{k}_p50', value=ev[k]['p50'], n=len(reqs))
         run.metric(**base_m, split='edit_vector', metric='reached_target', value=ev['reached_target'], n=len(reqs))
-        if args.save_round_weights:
+        if args.save_round_weights and (r % args.save_every == 0 or r == args.rounds):
             wdir: str = os.path.join(args.run_dir, 'round_weights')
             os.makedirs(wdir, exist_ok=True)
             torch.save({n: get_module(model, n).weight.detach().cpu() for n in edited_ever},
@@ -471,6 +521,16 @@ def main() -> None:
             f'held_new so far R@1 {a_n["R@1"]:.3f} R@10 {a_n["R@10"]:.3f} (n={len(new_rows)}) | '
             f'newest batch R@10 {newest["R@10"]:.3f} (n={newest["n"]})')
         run.headline(f'round {r}/{args.rounds}: init R@10 {a_i["R@10"]:.3f}, held_new R@10 {a_n["R@10"]:.3f}')
+        last_r = r
+        if args.stop_init_r1 >= 0 and a_i['R@1'] < args.stop_init_r1:
+            broke = f'round {r}: old-doc R@1 {a_i["R@1"]:.3f} < {args.stop_init_r1}'
+            log(f'BROKE after round {r}: old-doc R@1 {a_i["R@1"]:.3f} below {args.stop_init_r1}; stopping')
+            break
+    if broke and args.save_round_weights and last_r >= start_r:
+        wdir2: str = os.path.join(args.run_dir, 'round_weights')
+        os.makedirs(wdir2, exist_ok=True)
+        torch.save({n: get_module(model, n).weight.detach().cpu() for n in edited_ever},
+                   os.path.join(wdir2, f'round{last_r:03d}.pt'))
 
     if args.no_eval:
         run.headline(f'replay done ({args.rounds} rounds, no eval)')
@@ -481,10 +541,13 @@ def main() -> None:
     fb: int = args.final_beams
     run.phase('final_eval', note=f'full dev1 + all held_new, {fb} beams')
     init_f: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, init_full, fb, 4)
-    new_f: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map, held_new_all, fb, 4)
+    if broke:
+        log(f'stopped: {broke}; final eval after round {last_r}')
+    new_f: List[Dict[str, Any]] = evaluate(model, tok, trie, docid_map,
+                                           [x for x in held_new_all if x['doc_round'] <= last_r], fb, 4)
     for split, rows in (('init_full', init_f), ('held_new_full', new_f)):
         for k, v in agg(rows, fb).items():
-            run.metric(**axes, config='final', round=args.rounds, split=split, metric=k, value=v, n=len(rows),
+            run.metric(**axes, config='final', round=last_r, split=split, metric=k, value=v, n=len(rows),
                        beams=fb)
         run.items([{**x, **axes, 'round': 'final', 'beams': fb} for x in rows])
     a_i, a_n = agg(init_f, fb), agg(new_f, fb)
