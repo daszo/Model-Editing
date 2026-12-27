@@ -108,3 +108,14 @@ cd ~/projects/DOME
   batch 128 x 8 accumulation, bf16, resume) into `data/output/t5-large-dome-gr/`.
   Watch: `python3 runs/dome_progress.py -w`.
 - `runs/dome_upstream_t5base_100docs_train2test/` is superseded (train2 used as test set).
+
+## 2026-12-27: t5-large only, 100 beams, new DOME commit, sequential runs
+
+- All work is t5-large; every score at 100 beams. Results, commands and run names: `notes/t5-large-results-report.md`
+  (sections 11 – 23 for 21 – 27 Dec).
+- Upstream DOME commit `e8e8481` (25 Dec: `update_scale`, per-size configs, train2 eval) is exported to
+  `runs/dome_code_e8e8481`; `~/projects/GR/DOME` is still at `5f6d2bc`. Scripts pick a DOME copy with `DOME_DIR`/`DOME_SHA`.
+- Queue: `queues/t5large_todo_queue.sh` reads `queues/t5large_todo_jobs.txt`, runs from a `git archive` export
+  (`runs/code_todo_*`, commit in `CODE_SHA`), serialised by `runs/t5large_todo_queue.lock`; log `runs/t5large_todo_queue.log`.
+- Running from 27 Dec 21:24 UTC (commit `1718398`): B with the new settings continued to 10,000 docs or until it breaks,
+  then 10 × 100 overlapping blocks (2–6/6–10/10–14/14–18 and 3–7/7–11/11–15) and B reversed (12–16/7–11/2–6).
