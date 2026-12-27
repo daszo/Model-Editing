@@ -35,3 +35,6 @@ mose_cfg1000_t5large_1000docs           mose_new 1000 none
 mose_cfg1000_translate_t5large_1000docs  mose_new 1000 translate
 # 9. (2026-12-26) MOSE + translate, 10 x 100 sequential, base DOME 100-doc settings (5f6d2bc, 14-18, lambda 300), cov refresh
 mose_translate_seq_t5large_10x100_refreshcov  seq_run --refresh_cov --eval_beams 100 --save_round_weights --update mose --preserve_lambda 1 --mose_post translate
+# 10. (2026-12-27) sequential 10 x 100 with the new DOME settings (e8e8481): (a) their config every round, (b) B with their settings
+dome_e8e8481_seq_t5large_10x100_cfg1000_fixed    seq_new /home/ubuntu/projects/GR/model_editing/runs/dome_code_e8e8481/configs/dome_1000.json
+dome_e8e8481_seq_t5large_10x100_cfg_blocks_B     seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27f/queues/hp_blocks5_e8e8481cfg.json --layer_starts 2 7 12
