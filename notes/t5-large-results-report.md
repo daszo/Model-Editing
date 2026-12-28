@@ -591,7 +591,10 @@ DOME's sequential collapse with it. A negative result with a mechanism (unreacha
 
 ## 18. New DOME commit `e8e8481` (25 Dec 2026)
 
-Commit "整理DOME编辑配置与评估流程" by zhangzhen-research (co-authored by Claude Code). Not pulled into `~/projects/GR/DOME`
+Commit "整理DOME编辑配置与评估流程" by zhangzhen-research (co-authored by Claude Code).
+**Hash note (28 Dec):** upstream rewrote its history; `e8e8481` is now `272b294` on `origin/main`, with an identical file tree
+(checked with `git rev-parse e8e8481^{tree}` = `272b294^{tree}`). Every run tagged `dome_sha e8e8481` ran that code. Two later
+commits (`8a822bb`, `c1f98d8`, 28 Dec) only reformat the README results table (the "queries" column dropped; numbers unchanged). Not pulled into `~/projects/GR/DOME`
 (still `5f6d2bc`); exported to `runs/dome_code_e8e8481`. `compute_z`, covariance, nethook and utils are unchanged.
 
 **What changed:**

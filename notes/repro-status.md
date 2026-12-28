@@ -119,3 +119,5 @@ cd ~/projects/DOME
   (`runs/code_todo_*`, commit in `CODE_SHA`), serialised by `runs/t5large_todo_queue.lock`; log `runs/t5large_todo_queue.log`.
 - Running from 27 Dec 21:24 UTC (commit `1718398`): B with the new settings continued to 10,000 docs or until it breaks,
   then 10 × 100 overlapping blocks (2–6/6–10/10–14/14–18 and 3–7/7–11/11–15) and B reversed (12–16/7–11/2–6).
+- 2026-12-28: upstream rewrote `e8e8481` as `272b294` (identical tree) and added two README-only commits (`8a822bb`,
+  `c1f98d8`). No code or config change; no rerun needed. `tests/test_parallel_editor.py` is still missing upstream.
