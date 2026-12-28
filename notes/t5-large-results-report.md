@@ -737,7 +737,7 @@ Editing time = edit vectors + weight update + covariance refreshes, without retr
   one-shot share the same 1,000 docs.
 - Full retraining diverged after epoch 35; the baseline is the epoch-29 checkpoint, trained without real queries for new docs.
 
-## 23. Running and not done (27 Dec)
+## 23. Running and not done (27 Dec; superseded by section 26)
 
 Queued after run (b) (`queues/t5large_todo_jobs.txt`, section 11 of the job list), new settings, 5-layer blocks:
 - B continued from (b) round 10, 100 docs per round, until 10,000 docs (100 rounds) or until it breaks (singular solve, or
@@ -756,7 +756,50 @@ Run `dome_e8e8481_seq_t5large_cfg_blocks_B_to10000` (code `1718398`): continues
 `round_weights/round050.pt`. Full-set 100-beam scores of round 50: run `dome_e8e8481_seq_t5large_cfg_blocks_B_to10000_round50_full`
 (`eval_saved_rounds.py --skip_final_check`).
 
-Results: see 24a (filled in after round 50).
+### 24a. Per round (interim, up to round 41; final round-50 numbers to be added)
+
+New docs: all dev2 queries of the docs edited so far (100 beams). Old docs: fixed 1,000-query dev1 sample. "Earlier edits
+correct": request accuracy on the requests of rounds 11 onward only (limitation 2). Rounds 1–10: section 19 (b).
+
+| Round | Docs edited | New R@1 / R@10 | Old R@1 | Earlier edits correct | Largest update | \|δ\| | Arrives | On target |
+|---|---|---|---|---|---|---|---|---|
+| 11 | 1,100 | 0.549 / 0.728 | 0.636 | – | 462 | 488 | 79% | 100% |
+| 15 | 1,500 | 0.512 / 0.689 | 0.633 | 93% | 684 | 1,199 | 94% | 100% |
+| 20 | 2,000 | 0.452 / 0.643 | 0.601 | 92% | 1,449 | 391 | 70% | 100% |
+| 25 | 2,500 | 0.389 / 0.586 | 0.577 | 87% | 337 | 223 | 65% | 100% |
+| 30 | 3,000 | 0.342 / 0.554 | 0.558 | 83% | 725 | 1,268 | 89% | 100% |
+| 35 | 3,500 | 0.314 / 0.531 | 0.543 | 81% | 379 | 357 | 68% | 100% |
+| 40 | 4,000 | 0.272 / 0.460 | 0.514 | 76% | 285 | 205 | 57% | 100% |
+| 41 | 4,100 | 0.272 / 0.458 | 0.511 | 76% | 382 | 342 | 67% | 100% |
+
+- No collapse: weight updates stay below 1,500, edit vectors still reach their target, and the newest round's docs are
+  learned (newest-batch R@10 ~0.7–0.9, on 6–16 queries).
+- What declines is everything edited earlier: new-doc R@1 −0.007 per round, old-doc R@1 −0.004 per round.
+- The share that arrives falls on blocks 2–6 and 7–11 from round 20 on (57–70%), but not on 12–16 (89–94%).
+
+### 24b. How long a learned doc stays learned (interim, rounds 1–41)
+
+`retention_after_edit.py runs/dome_e8e8481_seq_t5large_10x100_cfg_blocks_B runs/dome_e8e8481_seq_t5large_cfg_blocks_B_to10000`
+(code `46ddfd0`; rounds 1–10 from run (b), 11+ from the continuation; no GPU). Per new-doc test query: right in the round its
+doc was edited, and still right N rounds later.
+
+| | R@1 | R@10 |
+|---|---|---|
+| Right right after the edit | 60.2% (793 / 1,318) | 75.8% (999 / 1,318) |
+| … still right 1 round later | 95.4% | 98.0% |
+| 2 rounds later | 92.5% | 96.4% |
+| 5 rounds later | 86.6% | 92.3% |
+| 10 rounds later | 76.5% | 86.8% |
+| 20 rounds later | 58.8% | 73.2% |
+| 30 rounds later | 43.7% | 63.4% |
+| 40 rounds later (n = 57 / 76) | 33% | 50% |
+
+At round 41, still right (R@1) by edit round: 1–10: 0.38 (n = 625), 11–20: 0.39 (n = 56), 21–30: 0.64 (n = 55), 31–40: 0.77
+(n = 53).
+
+- About 40% of the new-doc queries are never right (R@1) even right after their edit; of those that are, ~2–3% are lost per
+  round, steadily (half after ~25 rounds). The pooled new-doc score falls mainly through this forgetting.
+- Plausible cause (not tested): the covariance only protects old docs (`train1`), not the new docs of earlier rounds (sec. 25).
 
 ### Limitations of this run (to fix later)
 
@@ -774,3 +817,50 @@ Results: see 24a (filled in after round 50).
    this one sequence (one seed) and inherits limitation 1 for docs edited after round 10 (n ≈ 40–60 per 10-round group).
    Fix later: the same measurement on more seeds and on the other schedules (A, C, high to low, the new overlap runs), which
    all log per-query ranks every round (`retention_after_edit.py <run dirs>`).
+
+## 25. Paper vs code vs our results (for the reproducibility discussion, 28 Dec)
+
+Paper: `notes/paper.md` (line numbers below). Code: upstream `272b294` (= `e8e8481`, identical tree) and `5f6d2bc`.
+
+| # | Paper | Code / README | Ours (t5-large, 100 beams) |
+|---|---|---|---|
+| 1 | New docs = 10% of the corpus (l. 617), DOME new R@1 0.686, old 0.696 → 0.692 (Tables 2–3) | README up to 1,000 docs: new Hit@1 0.645 / @10 0.815 / @100 0.848, old only as Hit@10 (0.813) | Paper settings: 1,000 docs 0.367 (3 seeds), 10,000 collapses. `dome_1000.json`: 0.610 / 0.774 / 0.829, old R@1 0.698 → 0.578, R@10 0.806 |
+| 2 | Layers 14–18 (l. 633) | Per-size configs: 14–18, 9–18, 5–18, 3–18, 0–18 | 14–18 works at 100 docs only |
+| 3 | Eq. (7)–(8) (l. 327–336): old keys enter as the full K₀K₀ᵀ, no weight | Averaged covariance × `mom2_update_weight` (300 → 1,000 default; 3,000–7,000 in configs) | Literal Eq. (8) ≈ weight 400,000 (the 400,000 covariance positions); queued (sec. 26) |
+| 4 | No overshoot | `update_scale` 1.75 (new 25 Dec; default 1.5) | Lifts the share that arrives at 1,000 docs from 45% to 74% |
+| 5 | New-doc test queries | README: one real `train2` query per edited doc | Release data has no `train2.json`; we use dev2 |
+| 6 | "From Scratch" new R@1 0.693 | not in the repo | Ours 0.554 (epoch 29; new docs only with pseudo-queries, diverged after epoch 35): a same-information baseline, not the paper's upper bound |
+| 7 | 4 A100s, TPD 2.14 s per doc | README: 8 GPUs | 1,000 docs in 5h39m on one 3090 (~20 s per doc) |
+| 8 | – | README lists `tests/test_parallel_editor.py` | not in the repo |
+
+Our README comparison at the README's metrics: 100 docs default, theirs 0.862 old Hit@10 / 0.720 / 0.790 / 0.850 new, ours
+0.862 / 0.723 / 0.762 / 0.871 (`runs/dome_upstream_t5large_100docs/edit_L14-18/eval.json`); 1,000 docs: row 1. The README
+reproduces closely; the paper's 10% result does not, and no released config covers it. The 200 / 300 / 500 configs are unrun.
+
+## 26. Queued experiments (28 Dec) and why
+
+Queue `runs/code_todo_2026-12-28h` (code `46ddfd0`), started automatically when `…_B_to10000` stops after round 50
+(~17:45 UTC 28 Dec). All: DOME `e8e8481`, 10 × 100 on the same 1,000 docs as all sequential runs, covariance refreshed every
+round, 100 beams, edit vectors and per-layer weight updates logged; forgetting curves afterwards with `retention_after_edit.py`.
+
+| Order | Run | Layers | λ | update_scale | Question |
+|---|---|---|---|---|---|
+| 1 | `dome_e8e8481_seq_t5large_10x100_cfg_L0-18_mom5000` | 0–18 fixed | 5,000 | 1.75 | Their 1,000-doc config with weaker preservation: does (a)'s collapse (λ 7,000) come earlier or later? |
+| 2 | `dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.0` | 14–18 fixed | 7,000 | 1.0 | Does stronger preservation alone stop the fixed-layer collapse? |
+| 3 | `dome_e8e8481_seq_t5large_10x100_L14-18_mom300_scale1.75` | 14–18 fixed | 300 | 1.75 | Does the overshoot alone change it? |
+| 4 | `dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.75` | 14–18 fixed | 7,000 | 1.75 | Both, on the paper's layers |
+| 5 | `dome_e8e8481_seq_t5large_10x100_L14-18_mom400000_scale1.0` | 14–18 fixed | 400,000 | 1.0 | The paper's Eq. (8) as written |
+| 6 | `dome_e8e8481_seq_t5large_cfg_blocks_B_to10000_round50_full` | – | – | – | Full-set 100-beam scores of round 50 of sec. 24 |
+| 7 | `dome_e8e8481_seq_t5large_10x100_cfg_overlap_2_6_10_14` | 2–6 / 6–10 / 10–14 / 14–18 | 7,000 | 1.75 | Blocks sharing one layer |
+| 8 | `dome_e8e8481_seq_t5large_10x100_cfg_overlap_3_7_11` | 3–7 / 7–11 / 11–15 | 7,000 | 1.75 | Same, three blocks |
+| 9 | `dome_e8e8481_seq_t5large_10x100_cfg_blocks_B_reversed` | 12–16 / 7–11 / 2–6 | 7,000 | 1.75 | B in the other order |
+
+Runs 2–5 are a sensitivity check of the main sequential claim (same layers every round collapse; moving between blocks does
+not). Until now λ, update_scale and the layers changed together (14–18 / 300 / 1.0 collapses in rounds 5–6; 0–18 / 7,000 / 1.75
+declines from round 4 and crashes in round 10; B is stable at 300 / 1.0 and at 7,000 / 1.75). Reading, fixed in advance:
+- if a fixed-14–18 run stays stable and matches B (new R@1 ≥ ~0.50 after 10 rounds, no collapse), the collapse was a
+  preservation/scale problem, and the block schedule matters less than claimed;
+- if they still collapse or learn little, the layer reuse is the cause.
+All four are reported whatever the outcome; none is used to pick settings. One seed: differences below ~0.03 are noise.
+Expected: 1 ends ~02:00 29 Dec; 2–5 ~6 h each, done ~02:00 31 Dec; then 6–9.
+
