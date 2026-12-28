@@ -44,6 +44,8 @@ dome_e8e8481_seq_t5large_10x100_cfg_blocks_B     seq_new /home/ubuntu/projects/G
 dome_e8e8481_seq_t5large_cfg_blocks_B_to10000  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 2 7 12 --rounds 100 --resume_from /home/ubuntu/projects/GR/model_editing/runs/dome_e8e8481_seq_t5large_10x100_cfg_blocks_B --then_all --save_every 10 --stop_init_r1 0.1 --retention_sample 300
 #   (2026-12-28, moved up by request) config layers 0-18 every round, update_scale 1.75, mom2_update_weight 5000 (not 7000)
 dome_e8e8481_seq_t5large_10x100_cfg_L0-18_mom5000  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_L0-18_e8e8481_mom5000.json
+#   (2026-12-28) B_to10000 stopped by request after round 50 (5,000 docs); full-set 100-beam scores of its round 50
+dome_e8e8481_seq_t5large_cfg_blocks_B_to10000_round50_full  rescore_at dome_e8e8481_seq_t5large_cfg_blocks_B_to10000 50
 #   blocks sharing one layer, and B reversed; 10 x 100 each
 dome_e8e8481_seq_t5large_10x100_cfg_overlap_2_6_10_14  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 2 6 10 14
 dome_e8e8481_seq_t5large_10x100_cfg_overlap_3_7_11     seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 3 7 11

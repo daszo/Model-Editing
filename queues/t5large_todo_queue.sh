@@ -20,6 +20,10 @@ rescore() {  # name, src run
   rm -rf "$M/runs/$1"; mkdir -p "$M/runs/$1/logs"
   $PY eval_saved_rounds.py --src_run "$M/runs/$2" --run_dir "$M/runs/$1" --rounds 1 2 3 4 5 6 7 8 9 \
       > "$M/runs/$1/logs/main.log" 2>&1; }
+rescore_at() {  # name, src run, rounds...: full 100-beam scores of saved rounds of a run stopped early (no model_final)
+  rm -rf "$M/runs/$1"; mkdir -p "$M/runs/$1/logs"
+  $PY eval_saved_rounds.py --src_run "$M/runs/$2" --run_dir "$M/runs/$1" --skip_final_check --rounds "${@:3}" \
+      > "$M/runs/$1/logs/main.log" 2>&1; }
 golden() {  # name: all 20 five-layer blocks, 100 proxy docs, old docs at 100 beams
   rm -rf "$M/runs/$1"; mkdir -p "$M/runs/$1/logs"
   $PY golden_blocks.py --run_dir "$M/runs/$1" --model_path $L --data_dir $D --hparams $C/hp_L14-18.json \

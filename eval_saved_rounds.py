@@ -23,6 +23,9 @@ def main() -> None:
     p.add_argument('--run_dir', required=True)
     p.add_argument('--rounds', type=int, nargs='+', required=True)
     p.add_argument('--beams', type=int, default=100)
+    p.add_argument('--skip_final_check', action='store_true',
+                   help='for a run stopped before its last round (no model_final): skip the model_final check and take '
+                        'the edited weight names from the last requested round')
     args: argparse.Namespace = p.parse_args()
     with open(os.path.join(args.src_run, 'run.json')) as f:
         src: Dict[str, Any] = json.load(f)['config']
@@ -32,18 +35,23 @@ def main() -> None:
     tok: Any = AutoTokenizer.from_pretrained(src['model_path'])
     model: Any = AutoModelForSeq2SeqLM.from_pretrained(src['model_path'])
 
-    # the saved weights of the last round must equal the run's own final model
-    last: Dict[str, torch.Tensor] = torch.load(os.path.join(args.src_run, 'round_weights', f'round{src["rounds"]:03d}.pt'))
-    final: Any = AutoModelForSeq2SeqLM.from_pretrained(os.path.join(args.src_run, 'model_final'))
-    final_sd: Dict[str, torch.Tensor] = final.state_dict()
+    if args.skip_final_check:
+        last_s: Dict[str, torch.Tensor] = torch.load(os.path.join(args.src_run, 'round_weights', f'round{max(args.rounds):03d}.pt'))
+        original_s: Dict[str, torch.Tensor] = {m: get_module(model, m).weight.detach().clone() for m in last_s}
+    last: Dict[str, torch.Tensor] = {} if args.skip_final_check else \
+        torch.load(os.path.join(args.src_run, 'round_weights', f'round{src["rounds"]:03d}.pt'))
+    final: Any = None if args.skip_final_check else AutoModelForSeq2SeqLM.from_pretrained(os.path.join(args.src_run, 'model_final'))
+    final_sd: Dict[str, torch.Tensor] = {} if final is None else final.state_dict()
     base_sd: Dict[str, torch.Tensor] = model.state_dict()
     k: str
-    for k in base_sd:
+    for k in ([] if args.skip_final_check else base_sd):
         n: str = k.removesuffix('.weight')
         assert torch.equal(final_sd[k], last[n] if n in last else base_sd[k]), f'saved weights differ from final: {k}'
-    print('check ok: original model + saved weights of the last round == model_final', flush=True)
+    print('check skipped (--skip_final_check)' if args.skip_final_check else
+          'check ok: original model + saved weights of the last round == model_final', flush=True)
     del final, final_sd, base_sd
-    original: Dict[str, torch.Tensor] = {m: get_module(model, m).weight.detach().clone() for m in last}
+    original: Dict[str, torch.Tensor] = original_s if args.skip_final_check else \
+        {m: get_module(model, m).weight.detach().clone() for m in last}
     model = model.cuda().eval()
 
     d: str = src['data_dir']
