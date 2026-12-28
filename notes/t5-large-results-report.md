@@ -747,3 +747,30 @@ Queued after run (b) (`queues/t5large_todo_jobs.txt`, section 11 of the job list
 
 Not done: DOME with the new config's layers 0–18 at 100 docs (the direct baseline for MOSE + translate at 100 docs);
 their 200 / 300 / 500 configs; seeds for the new-settings runs; the 2×100 … 9×100 series.
+
+## 24. B with the new settings beyond 1,000 docs (stopped at 5,000 docs by request)
+
+Run `dome_e8e8481_seq_t5large_cfg_blocks_B_to10000` (code `1718398`): continues
+`dome_e8e8481_seq_t5large_10x100_cfg_blocks_B` from its round-10 weights (`--resume_from`), same B schedule and settings,
+100 docs per round. Planned to 100 rounds (10,000 docs); **stopped by request after round 50** (5,000 docs), weights saved as
+`round_weights/round050.pt`. Full-set 100-beam scores of round 50: run `dome_e8e8481_seq_t5large_cfg_blocks_B_to10000_round50_full`
+(`eval_saved_rounds.py --skip_final_check`).
+
+Results: see 24a (filled in after round 50).
+
+### Limitations of this run (to fix later)
+
+1. **Uneven weighting of the new-doc score.** Only 1,847 new docs have dev2 test queries. Rounds 1–10 use 1,000 of them
+   (1,024 queries); from round 11 (`--then_all`) the rest of the pool is mixed with the 8,153 new docs that have no test
+   queries, so each later round adds only ~10 scored queries. The "all docs so far" new-doc score is therefore ~80% the
+   survival of the first 1,000 docs, and the newest-batch score rests on 6–16 queries (±0.15). Fix later: score later rounds
+   on docs with test queries only (e.g. reserve the remaining 847 dev2 docs evenly over the rounds, or use pseudo-query
+   held-out checks for docs without dev2 queries), or report the score per edit-round group (as in 24b) rather than pooled.
+2. **No check of earlier edits for rounds 1–10.** A resumed run only re-checks the edit requests of its own rounds (11+);
+   "earlier edits correct" in this run therefore excludes rounds 1–10. Fix later: rebuild the requests of the source run's
+   rounds on resume.
+3. **Retention after editing is measured only on test queries that were right right after their edit** (24b): it shows how
+   long a learned doc stays learned, not why the other ~40% were never learned. It also comes from the per-round scoring of
+   this one sequence (one seed) and inherits limitation 1 for docs edited after round 10 (n ≈ 40–60 per 10-round group).
+   Fix later: the same measurement on more seeds and on the other schedules (A, C, high to low, the new overlap runs), which
+   all log per-query ranks every round (`retention_after_edit.py <run dirs>`).
