@@ -42,6 +42,8 @@ dome_e8e8481_seq_t5large_10x100_cfg_blocks_B     seq_new /home/ubuntu/projects/G
 #   B continued from dome_e8e8481_seq_t5large_10x100_cfg_blocks_B round 10 to 100 rounds (10,000 docs) or until it breaks
 #   (singular solve, or old-doc R@1 < 0.10); rounds 11+ use all remaining new docs; weights saved every 10 rounds
 dome_e8e8481_seq_t5large_cfg_blocks_B_to10000  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 2 7 12 --rounds 100 --resume_from /home/ubuntu/projects/GR/model_editing/runs/dome_e8e8481_seq_t5large_10x100_cfg_blocks_B --then_all --save_every 10 --stop_init_r1 0.1 --retention_sample 300
+#   (2026-12-28, moved up by request) config layers 0-18 every round, update_scale 1.75, mom2_update_weight 5000 (not 7000)
+dome_e8e8481_seq_t5large_10x100_cfg_L0-18_mom5000  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_L0-18_e8e8481_mom5000.json
 #   blocks sharing one layer, and B reversed; 10 x 100 each
 dome_e8e8481_seq_t5large_10x100_cfg_overlap_2_6_10_14  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 2 6 10 14
 dome_e8e8481_seq_t5large_10x100_cfg_overlap_3_7_11     seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 3 7 11
