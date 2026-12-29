@@ -49,6 +49,8 @@ dome_e8e8481_seq_t5large_10x100_cfg_L0-18_mom5000  seq_new /home/ubuntu/projects
 dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.0  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-28h/queues/hp_L14-18_e8e8481_mom7000_scale1.0.json
 dome_e8e8481_seq_t5large_10x100_L14-18_mom300_scale1.75  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-28h/queues/hp_L14-18_e8e8481_mom300_scale1.75.json
 dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.75  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-28h/queues/hp_L14-18_e8e8481_mom7000_scale1.75.json
+#   (2026-12-29, by request) B (2-6 / 7-11 / 12-16) as in cfg_blocks_B, only update_scale 1.75 -> 1.0
+dome_e8e8481_seq_t5large_10x100_blocks_B_mom7000_scale1.0  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-28h/queues/hp_blocks5_e8e8481_mom7000_scale1.0.json --layer_starts 2 7 12
 dome_e8e8481_seq_t5large_10x100_L14-18_mom400000_scale1.0  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-28h/queues/hp_L14-18_e8e8481_mom400000_scale1.0.json
 #   (2026-12-28) B_to10000 stopped by request after round 50 (5,000 docs); full-set 100-beam scores of its round 50
 dome_e8e8481_seq_t5large_cfg_blocks_B_to10000_round50_full  rescore_at dome_e8e8481_seq_t5large_cfg_blocks_B_to10000 50
