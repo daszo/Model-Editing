@@ -121,3 +121,5 @@ cd ~/projects/DOME
   then 10 × 100 overlapping blocks (2–6/6–10/10–14/14–18 and 3–7/7–11/11–15) and B reversed (12–16/7–11/2–6).
 - 2026-12-28: upstream rewrote `e8e8481` as `272b294` (identical tree) and added two README-only commits (`8a822bb`,
   `c1f98d8`). No code or config change; no rerun needed. `tests/test_parallel_editor.py` is still missing upstream.
+- 2026-12-31: all runs queued on 28 Dec finished (report section 27). Running since 09:14 UTC: seeds 1 and 2 of B and fixed
+  14–18 at λ 7,000 / `update_scale` 1.75 (queue code `5aa276e`, log `runs/t5large_todo_queue.log`).

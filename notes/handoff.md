@@ -1,5 +1,8 @@
 # Handoff: t5-large DOME runs (written 2026-12-28 13:30 UTC)
 
+**Update 31 Dec: the live-process and queue tables below are out of date.** Queue h finished; results are in report
+section 27, which also lists the four seed runs that are live now.
+
 For the next agent picking up the t5-large DOME / MOSE work. Results live in `notes/t5-large-results-report.md`
 (sections 11–26 cover 21–28 Dec); this file is only the state of play and how to carry on.
 

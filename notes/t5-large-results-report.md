@@ -1,4 +1,4 @@
-# t5-large DOME experiments: full report (2 – 27 Dec 2026)
+# t5-large DOME experiments: full report (2 – 31 Dec 2026)
 
 Everything run on t5-large for the DOME reproducibility study, in the order it was done, with
 all result tables. Code: upstream DOME at git `5f6d2bc` (`~/projects/GR/DOME`), our wrappers in
@@ -700,12 +700,21 @@ For comparison, old-settings B (section 12, full dev1): new R@1 0.650 → 0.520 
 | 10×100 C (3–7 / 6–10) | 0.498 / 0.679 | 0.552 / 0.767 | 3h04m | `dome_seq_t5large_10x100_blocks_C` |
 | 10×100 new config every round | crashed round 10 (round 9: 0.286 new / 0.117 old R@1) | | ~7h20m to round 9 | `dome_e8e8481_seq_t5large_10x100_cfg1000_fixed` |
 | 10×100 B with new settings | **0.554 / 0.736** | **0.642 / 0.844** | 4h00m | `dome_e8e8481_seq_t5large_10x100_cfg_blocks_B` |
+| 10×100 overlap 3–7 / 7–11 / 11–15, new settings | 0.568 / 0.750 | 0.635 / 0.844 | 3h53m | `dome_e8e8481_seq_t5large_10x100_cfg_overlap_3_7_11` |
+| 10×100 B reversed (12–16 / 7–11 / 2–6), new settings | 0.553 / 0.736 | 0.638 / 0.843 | 4h18m | `dome_e8e8481_seq_t5large_10x100_cfg_blocks_B_reversed` |
+| 10×100 overlap 2–6 / 6–10 / 10–14 / 14–18, new settings | 0.549 / 0.734 | 0.629 / 0.842 | 4h36m | `dome_e8e8481_seq_t5large_10x100_cfg_overlap_2_6_10_14` |
+| 10×100 B, λ 7,000, scale 1.0 | 0.417 / 0.635 | 0.672 / 0.861 | 3h58m | `dome_e8e8481_seq_t5large_10x100_blocks_B_mom7000_scale1.0` |
+| 10×100 fixed 14–18, λ 7,000, scale 1.0 | 0.448 / 0.648 | 0.657 / 0.854 | 5h56m | `dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.0` |
+| 10×100 fixed 14–18, λ 7,000, scale 1.75 | 0.420 / 0.603 | 0.609 / 0.806 | 6h00m | `dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.75` |
+| 10×100 fixed 14–18, λ 300, scale 1.75 | 0.000 / 0.000 | 0.000 / 0.000 | 6h28m | `dome_e8e8481_seq_t5large_10x100_L14-18_mom300_scale1.75` |
+| 10×100 fixed 14–18, λ 400,000, scale 1.0 (paper's Eq. 8) | 0.000 / 0.013 | 0.696 / 0.873 | 5h55m | `dome_e8e8481_seq_t5large_10x100_L14-18_mom400000_scale1.0` |
+| 10×100 fixed 0–18, λ 5,000, scale 1.75 | crashed round 7; after round 6 (600 docs, n = 611): 0.426 / 0.576 | 0.221 / 0.377 | 4h14m to round 6 | `dome_e8e8481_seq_t5large_10x100_cfg_L0-18_mom5000` |
 | MOSE rotation, one-shot 0–18 / 10×100 14–18 | 0.003 / 0.063 · 0.016 / 0.095 | 0.683 / 0.868 · 0.658 / 0.852 | | `mose_*` |
 | MOSE + translate, one-shot 0–18 / 10×100 14–18 | 0.617 / 0.778 · 0.000 / 0.000 | 0.556 / 0.788 · 0.000 / 0.001 | | `mose_*translate*` |
 
 Editing time = edit vectors + weight update + covariance refreshes, without retrieval scoring.
 
-## 21. Main findings (updated 27 Dec)
+## 21. Main findings (updated 31 Dec)
 
 1. **DOME reproduces at 100 docs; at 1,000 docs only with the new 25 Dec config.** With the paper's settings (14–18), 1,000
    docs gets 0.367 R@1 on 3 seeds and 10,000 docs collapses. With `configs/dome_1000.json` (0–18, update_scale 1.75, λ 7,000)
@@ -714,13 +723,14 @@ Editing time = edit vectors + weight update + covariance refreshes, without retr
 2. **Mechanism:** edit vectors stay the same size (|δ| ≈ 1,970) but the share that arrives falls with more docs (93% at 100 docs → 48% at 900, 45% at 1,000).
    The new `update_scale` overshoots to compensate (74% arrives) and the wider layer range adds capacity, at the cost of weight
    updates 2× the size of the weights.
-3. **Editing the same layers every round collapses**, with the paper's settings (rounds 5–6, 3 seeds) and with the new
-   config (degrades from round 4, crashes in round 10). The edits still arrive; the edit vectors grow and stop reaching their
-   target as the model breaks.
-4. **Moving the edits between layer blocks prevents the collapse** (B, high to low, A, C: no collapse; B and high to low beat
-   one-shot paper settings by ~0.13 R@1 on 3 seeds). Combined with the new settings, B is the best sequential run
-   (0.554 new / 0.642 old R@1 after 10 rounds, vs 0.501 / 0.591 with the paper's settings), the same new-doc score as
-   retraining.
+3. **Editing the same layers every round collapses in some settings, not all** (corrected 31 Dec, section 27). It collapses on
+   14–18 with λ 300 (paper's settings: rounds 5–6, 3 seeds; with scale 1.75: round 3) and on 0–18 with scale 1.75 (λ 5,000
+   crashes in round 7, λ 7,000 in round 10). On 14–18 with λ 7,000 it does **not** collapse within 10 rounds, at scale 1.0 or
+   1.75 (one seed), but it loses earlier edits steadily (86% and 76% still correct).
+4. **Moving the edits between layer blocks keeps more when edits overshoot** (section 27). At λ 7,000 / 1.75, four block
+   schedules end at 0.549–0.568 new / 0.629–0.642 old R@1 against 0.420 / 0.609 for fixed 14–18. Order and one shared layer
+   make no measurable difference. At scale 1.0 the schedule does not help new docs (B 0.417 vs fixed 0.448). With the paper's
+   settings, where fixed 14–18 collapses, B and high to low do not, and they beat one-shot by ~0.13 R@1 on 3 seeds.
 5. **Golden range** of 2–6 to 15–19 (unchanged at 100 beams); top blocks are bad; direction matters (low to high collapses,
    high to low does not).
 6. **MOSE does not transfer:** a rotation cannot make the outputs longer that new docs need (length ratio up to 3 at the top
@@ -729,7 +739,9 @@ Editing time = edit vectors + weight update + covariance refreshes, without retr
 
 ## 22. Caveats (updated)
 
-- Sequential results with the new settings, A, C, the golden blocks and all MOSE runs: one seed.
+- Sequential results with the new settings, A, C, the golden blocks and all MOSE runs: one seed. Seeds 1 and 2 of B and
+  fixed 14–18 at λ 7,000 / 1.75 have been running since 31 Dec (section 27).
+- Size of noise: section 27a. Two single-seed runs can differ by about 0.033 (new) and 0.013 (old) R@1 by chance.
 - New-doc scores at 100 docs rest on ~100 queries (one query = 0.01).
 - Per-round old-doc scores in new runs use a fixed 1,000-query dev1 sample; finals use all 5,939.
 - The new-config one-shot is scored on dev2 queries; their README on one train2 query per doc. Close but not the same test set.
@@ -756,7 +768,9 @@ Run `dome_e8e8481_seq_t5large_cfg_blocks_B_to10000` (code `1718398`): continues
 `round_weights/round050.pt`. Full-set 100-beam scores of round 50: run `dome_e8e8481_seq_t5large_cfg_blocks_B_to10000_round50_full`
 (`eval_saved_rounds.py --skip_final_check`).
 
-### 24a. Per round (interim, up to round 41; final round-50 numbers to be added)
+**Final after 50 rounds (5,000 docs), full sets, 100 beams: new 0.226 / 0.398 (n = 1,410), old 0.486 / 0.704 (n = 5,939).**
+
+### 24a. Per round
 
 New docs: all dev2 queries of the docs edited so far (100 beams). Old docs: fixed 1,000-query dev1 sample. "Earlier edits
 correct": request accuracy on the requests of rounds 11 onward only (limitation 2). Rounds 1–10: section 19 (b).
@@ -771,13 +785,15 @@ correct": request accuracy on the requests of rounds 11 onward only (limitation 
 | 35 | 3,500 | 0.314 / 0.531 | 0.543 | 81% | 379 | 357 | 68% | 100% |
 | 40 | 4,000 | 0.272 / 0.460 | 0.514 | 76% | 285 | 205 | 57% | 100% |
 | 41 | 4,100 | 0.272 / 0.458 | 0.511 | 76% | 382 | 342 | 67% | 100% |
+| 45 | 4,500 | 0.237 / 0.423 | 0.484 | 71% | 747 | 1,367 | 85% | 100% |
+| 50 | 5,000 | 0.226 / 0.398 | 0.468 | 68% | 384 | 332 | 63% | 100% |
 
 - No collapse: weight updates stay below 1,500, edit vectors still reach their target, and the newest round's docs are
   learned (newest-batch R@10 ~0.7–0.9, on 6–16 queries).
 - What declines is everything edited earlier: new-doc R@1 −0.007 per round, old-doc R@1 −0.004 per round.
-- The share that arrives falls on blocks 2–6 and 7–11 from round 20 on (57–70%), but not on 12–16 (89–94%).
+- The share that arrives falls on blocks 2–6 and 7–11 from round 20 on (57–70%), and falls more slowly on 12–16 (94% at round 15, 85% at round 45).
 
-### 24b. How long a learned doc stays learned (interim, rounds 1–41)
+### 24b. How long a learned doc stays learned (rounds 1–50)
 
 `retention_after_edit.py runs/dome_e8e8481_seq_t5large_10x100_cfg_blocks_B runs/dome_e8e8481_seq_t5large_cfg_blocks_B_to10000`
 (code `46ddfd0`; rounds 1–10 from run (b), 11+ from the continuation; no GPU). Per new-doc test query: right in the round its
@@ -785,17 +801,17 @@ doc was edited, and still right N rounds later.
 
 | | R@1 | R@10 |
 |---|---|---|
-| Right right after the edit | 60.2% (793 / 1,318) | 75.8% (999 / 1,318) |
-| … still right 1 round later | 95.4% | 98.0% |
-| 2 rounds later | 92.5% | 96.4% |
-| 5 rounds later | 86.6% | 92.3% |
-| 10 rounds later | 76.5% | 86.8% |
-| 20 rounds later | 58.8% | 73.2% |
-| 30 rounds later | 43.7% | 63.4% |
-| 40 rounds later (n = 57 / 76) | 33% | 50% |
+| Right right after the edit | 59.6% (840 / 1,410) | 74.7% (1,053 / 1,410) |
+| … still right 1 round later | 95.6% | 98.0% |
+| 2 rounds later | 92.8% | 96.6% |
+| 5 rounds later | 86.8% | 92.2% |
+| 10 rounds later | 75.9% | 86.7% |
+| 20 rounds later | 58.3% | 72.9% |
+| 30 rounds later | 42.9% | 62.3% |
+| 40 rounds later (n = 625 / 789) | 34.1% | 50.3% |
 
-At round 41, still right (R@1) by edit round: 1–10: 0.38 (n = 625), 11–20: 0.39 (n = 56), 21–30: 0.64 (n = 55), 31–40: 0.77
-(n = 53).
+At round 50, still right (R@1) by edit round: 1–10: 0.30 (n = 625), 11–20: 0.27 (n = 56), 21–30: 0.45 (n = 55), 31–40: 0.58
+(n = 53), 41–50: 0.94 (n = 51).
 
 - About 40% of the new-doc queries are never right (R@1) even right after their edit; of those that are, ~2–3% are lost per
   round, steadily (half after ~25 rounds). The pooled new-doc score falls mainly through this forgetting.
@@ -837,7 +853,7 @@ Our README comparison at the README's metrics: 100 docs default, theirs 0.862 ol
 0.862 / 0.723 / 0.762 / 0.871 (`runs/dome_upstream_t5large_100docs/edit_L14-18/eval.json`); 1,000 docs: row 1. The README
 reproduces closely; the paper's 10% result does not, and no released config covers it. The 200 / 300 / 500 configs are unrun.
 
-## 26. Queued experiments (28 Dec) and why
+## 26. Queued experiments (28 Dec) and why (all finished 31 Dec; results in section 27)
 
 Queue `runs/code_todo_2026-12-28h` (code `46ddfd0`), started automatically when `…_B_to10000` stops after round 50
 (~17:45 UTC 28 Dec). All: DOME `e8e8481`, 10 × 100 on the same 1,000 docs as all sequential runs, covariance refreshed every
@@ -864,3 +880,204 @@ declines from round 4 and crashes in round 10; B is stable at 300 / 1.0 and at 7
 All four are reported whatever the outcome; none is used to pick settings. One seed: differences below ~0.03 are noise.
 Expected: 1 ends ~02:00 29 Dec; 2–5 ~6 h each, done ~02:00 31 Dec; then 6–9.
 
+## 27. Results of the section 26 runs, and how large noise is (31 Dec)
+
+All runs in section 26 finished; the B run at scale 1.0 was added on 29 Dec by request. Queue code `5aa276e`; DOME `e8e8481`;
+command and SHA in each `runs/<run>/run.json`, log in `runs/<run>/logs/main.log`. 10 × 100 on the same 1,000 docs, covariance
+refreshed, seed 0, 100 beams. Final scores: section 20.
+
+### 27a. How large a difference has to be
+
+`.venv/bin/python paired_noise.py` (no GPU). The ~0.03 in section 26 was a rule of thumb; this measures it.
+
+| Source of noise | New R@1 | Old R@1 |
+|---|---|---|
+| Which test queries: 95% half-width of a paired difference between two runs | ±0.020 – 0.030 (n = 1,024) | ±0.016 – 0.023 (1,000-query sample) |
+| Seed: pooled sd over seeds 0 / 1 / 2 of one-shot, B and high to low (paper settings) | 0.012 | 0.005 |
+| **Seed: difference two single-seed runs can show by chance (95%)** | **0.033** | **0.013** (full set) |
+
+- 0.03 is about right for new docs and too large for old docs, where the full set (n = 5,939) resolves ~0.013.
+- Limits: the seed estimate has 6 degrees of freedom and comes from the paper-settings runs, not these. A seed changes which
+  docs are edited, so runs that share a seed may differ by less than this.
+
+### 27b. Layers × overshoot at λ 7,000 (new / old R@1, full sets)
+
+| | Scale 1.0 | Scale 1.75 |
+|---|---|---|
+| Fixed 14–18 | 0.448 / 0.657 | 0.420 / 0.609 |
+| B | 0.417 / 0.672 | **0.554 / 0.642** |
+
+- **Scale 1.75:** B − fixed = +0.134 new (paired 95% interval +0.104 to +0.163), +0.034 old. Both exceed 27a.
+- **Scale 1.0:** B − fixed = −0.031 new (−0.058 to −0.005: above query noise, just inside seed noise), +0.014 old (borderline).
+- **Overshoot helps B on new docs (+0.137) and costs it 0.029 on old docs.** On fixed 14–18 it raises round 1 (0.621 vs 0.515)
+  but ends lower on both (−0.028 new, within seed noise; −0.049 old), with fewer earlier edits correct (76% vs 86%).
+
+### 27c. Block schedules at λ 7,000 / 1.75
+
+| Schedule | New R@1 / R@10 | Old R@1 / R@10 | Earlier edits correct | Right after the edit (R@1) | Still right 5 rounds later |
+|---|---|---|---|---|---|
+| Overlap 3–7 / 7–11 / 11–15 | 0.568 / 0.750 | 0.635 / 0.844 | 93% | 64.5% | 89% |
+| B 2–6 / 7–11 / 12–16 | 0.554 / 0.736 | 0.642 / 0.844 | 92% | 61.0% | 86% |
+| B reversed 12–16 / 7–11 / 2–6 | 0.553 / 0.736 | 0.638 / 0.843 | 91% | 61.7% | 88% |
+| Overlap 2–6 / 6–10 / 10–14 / 14–18 | 0.549 / 0.734 | 0.629 / 0.842 | 91% | 60.4% | 85% |
+| Fixed 14–18 | 0.420 / 0.603 | 0.609 / 0.806 | 76% | 63.6% | 65% |
+
+(Last two columns: `retention_after_edit.py runs/<run> --k 1 --ages 1 2 5 9`.)
+
+- The four schedules differ by at most 0.020 (new) and 0.013 (old) R@1: no winner can be named from one seed.
+- All four beat fixed 14–18 by 0.129–0.148 new and 0.020–0.034 old. Fixed 14–18 learns as many docs right after the edit; it
+  loses them faster.
+
+### 27d. Reading against the rule set in section 26
+
+- λ 7,000 on 14–18 does not collapse, at either scale, while λ 300 does at both: on these layers the collapse was a
+  **preservation** problem. "Same layers every round collapses" is too strong.
+- Neither fixed 14–18 run reaches ~0.50 new R@1, so neither "matches B" (0.554): the first branch of the rule is only half
+  met. Layer reuse costs retention, not stability, at this λ. The rule did not foresee this in-between outcome.
+- λ alone is not enough on every layer range: 0–18 with scale 1.75 breaks at λ 5,000 (round 7) and at λ 7,000 (round 10).
+  Scale 1.0 on 0–18 was not run.
+- The paper's Eq. (8) read literally (λ = 400,000) leaves old docs intact and adds nothing: ~6% of each requested change
+  arrives and 1–2% of edit requests are correct.
+- Scope: 10 rounds, one seed. 14–18 is the only fixed 5-layer block tested at λ 7,000.
+
+### 27e. Running since 31 Dec 09:14 UTC (by request)
+
+Seeds 1 and 2 of the main comparison at λ 7,000 / 1.75, same queue code: `dome_e8e8481_seq_t5large_10x100_cfg_blocks_B_seed{1,2}`
+and `dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.75_seed{1,2}`. No results yet.
+
+### 27f. Per round
+
+"New edits correct" = requests of this round's docs right after the update. B at 7,000 / 1.75: section 19 (b).
+
+**Overlap 3–7 / 7–11 / 11–15, 7,000 / 1.75**: `dome_e8e8481_seq_t5large_10x100_cfg_overlap_3_7_11`.
+
+| Round | Layers | New R@1 / R@10 | Old R@1 (sample) | New edits correct | Earlier edits correct | Largest update | \|δ\| | Arrives | On target |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 3–7 | 0.650 / 0.786 | 0.693 | 95% | – | 442 | 362 | 88% | 100% |
+| 2 | 7–11 | 0.611 / 0.764 | 0.685 | 98% | 94% | 609 | 640 | 92% | 100% |
+| 3 | 11–15 | 0.627 / 0.776 | 0.683 | 99% | 95% | 724 | 1,124 | 98% | 100% |
+| 4 | 3–7 | 0.610 / 0.758 | 0.671 | 96% | 96% | 394 | 337 | 83% | 100% |
+| 5 | 7–11 | 0.620 / 0.762 | 0.661 | 98% | 95% | 537 | 575 | 87% | 100% |
+| 6 | 11–15 | 0.601 / 0.746 | 0.655 | 99% | 95% | 678 | 1,077 | 94% | 100% |
+| 7 | 3–7 | 0.608 / 0.761 | 0.646 | 96% | 95% | 371 | 302 | 82% | 100% |
+| 8 | 7–11 | 0.598 / 0.766 | 0.644 | 98% | 94% | 536 | 540 | 83% | 100% |
+| 9 | 11–15 | 0.578 / 0.750 | 0.639 | 99% | 94% | 716 | 1,134 | 96% | 100% |
+| 10 | 3–7 | 0.568 / 0.750 | 0.629 | 95% | 93% | 336 | 285 | 79% | 100% |
+
+**Overlap 2–6 / 6–10 / 10–14 / 14–18, 7,000 / 1.75**: `dome_e8e8481_seq_t5large_10x100_cfg_overlap_2_6_10_14`.
+
+| Round | Layers | New R@1 / R@10 | Old R@1 (sample) | New edits correct | Earlier edits correct | Largest update | \|δ\| | Arrives | On target |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 2–6 | 0.553 / 0.738 | 0.694 | 91% | – | 488 | 328 | 82% | 100% |
+| 2 | 6–10 | 0.586 / 0.754 | 0.686 | 98% | 90% | 536 | 544 | 87% | 100% |
+| 3 | 10–14 | 0.611 / 0.759 | 0.676 | 99% | 93% | 671 | 970 | 96% | 100% |
+| 4 | 14–18 | 0.593 / 0.751 | 0.669 | 100% | 93% | 830 | 2,037 | 104% | 98% |
+| 5 | 2–6 | 0.587 / 0.742 | 0.673 | 92% | 94% | 429 | 283 | 78% | 100% |
+| 6 | 6–10 | 0.573 / 0.732 | 0.663 | 97% | 93% | 449 | 447 | 78% | 100% |
+| 7 | 10–14 | 0.579 / 0.729 | 0.652 | 99% | 92% | 564 | 823 | 89% | 100% |
+| 8 | 14–18 | 0.574 / 0.751 | 0.655 | 99% | 92% | 850 | 1,998 | 98% | 98% |
+| 9 | 2–6 | 0.555 / 0.737 | 0.647 | 91% | 92% | 388 | 270 | 72% | 100% |
+| 10 | 6–10 | 0.549 / 0.734 | 0.637 | 97% | 91% | 454 | 420 | 77% | 100% |
+
+**B reversed, 7,000 / 1.75**: `dome_e8e8481_seq_t5large_10x100_cfg_blocks_B_reversed`.
+
+| Round | Layers | New R@1 / R@10 | Old R@1 (sample) | New edits correct | Earlier edits correct | Largest update | \|δ\| | Arrives | On target |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 12–16 | 0.680 / 0.796 | 0.690 | 100% | – | 724 | 1,310 | 104% | 100% |
+| 2 | 7–11 | 0.635 / 0.759 | 0.682 | 98% | 99% | 522 | 568 | 85% | 100% |
+| 3 | 2–6 | 0.611 / 0.762 | 0.676 | 93% | 98% | 456 | 308 | 82% | 100% |
+| 4 | 12–16 | 0.598 / 0.756 | 0.665 | 100% | 95% | 725 | 1,336 | 101% | 100% |
+| 5 | 7–11 | 0.606 / 0.766 | 0.661 | 98% | 95% | 477 | 513 | 82% | 100% |
+| 6 | 2–6 | 0.579 / 0.750 | 0.651 | 90% | 95% | 408 | 282 | 74% | 100% |
+| 7 | 12–16 | 0.586 / 0.755 | 0.651 | 100% | 93% | 725 | 1,325 | 100% | 100% |
+| 8 | 7–11 | 0.592 / 0.758 | 0.649 | 98% | 94% | 456 | 488 | 79% | 100% |
+| 9 | 2–6 | 0.565 / 0.754 | 0.645 | 91% | 93% | 376 | 273 | 73% | 100% |
+| 10 | 12–16 | 0.553 / 0.736 | 0.638 | 100% | 91% | 728 | 1,326 | 100% | 100% |
+
+**B, 7,000 / 1.0**: `dome_e8e8481_seq_t5large_10x100_blocks_B_mom7000_scale1.0`.
+
+| Round | Layers | New R@1 / R@10 | Old R@1 (sample) | New edits correct | Earlier edits correct | Largest update | \|δ\| | Arrives | On target |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 2–6 | 0.330 / 0.563 | 0.696 | 78% | – | 235 | 328 | 46% | 100% |
+| 2 | 7–11 | 0.404 / 0.601 | 0.687 | 91% | 77% | 269 | 633 | 54% | 100% |
+| 3 | 12–16 | 0.462 / 0.640 | 0.685 | 94% | 84% | 403 | 1,297 | 60% | 100% |
+| 4 | 2–6 | 0.444 / 0.622 | 0.684 | 79% | 86% | 232 | 325 | 47% | 100% |
+| 5 | 7–11 | 0.453 / 0.634 | 0.683 | 92% | 84% | 257 | 592 | 53% | 100% |
+| 6 | 12–16 | 0.435 / 0.619 | 0.681 | 94% | 84% | 371 | 1,205 | 59% | 100% |
+| 7 | 2–6 | 0.441 / 0.645 | 0.677 | 84% | 85% | 211 | 301 | 48% | 100% |
+| 8 | 7–11 | 0.436 / 0.650 | 0.681 | 91% | 85% | 257 | 580 | 52% | 100% |
+| 9 | 12–16 | 0.427 / 0.637 | 0.680 | 96% | 85% | 386 | 1,271 | 62% | 100% |
+| 10 | 2–6 | 0.417 / 0.635 | 0.671 | 79% | 85% | 213 | 292 | 47% | 100% |
+
+**Fixed 14–18, 7,000 / 1.75**: `dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.75`.
+
+| Round | Layers | New R@1 / R@10 | Old R@1 (sample) | New edits correct | Earlier edits correct | Largest update | \|δ\| | Arrives | On target |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 14–18 | 0.621 / 0.777 | 0.689 | 100% | – | 817 | 1,956 | 104% | 97% |
+| 2 | 14–18 | 0.611 / 0.734 | 0.684 | 100% | 98% | 855 | 2,026 | 99% | 98% |
+| 3 | 14–18 | 0.617 / 0.749 | 0.682 | 100% | 96% | 868 | 2,058 | 95% | 98% |
+| 4 | 14–18 | 0.600 / 0.728 | 0.674 | 99% | 95% | 955 | 2,165 | 96% | 98% |
+| 5 | 14–18 | 0.573 / 0.711 | 0.656 | 99% | 92% | 960 | 2,126 | 95% | 99% |
+| 6 | 14–18 | 0.535 / 0.689 | 0.650 | 99% | 90% | 959 | 2,155 | 91% | 98% |
+| 7 | 14–18 | 0.502 / 0.664 | 0.632 | 99% | 87% | 971 | 2,257 | 90% | 98% |
+| 8 | 14–18 | 0.493 / 0.651 | 0.639 | 98% | 84% | 1,010 | 2,321 | 88% | 98% |
+| 9 | 14–18 | 0.459 / 0.633 | 0.640 | 98% | 81% | 1,050 | 2,422 | 88% | 97% |
+| 10 | 14–18 | 0.420 / 0.603 | 0.618 | 97% | 76% | 1,132 | 2,471 | 87% | 97% |
+
+**Fixed 14–18, 7,000 / 1.0**: `dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.0`.
+
+| Round | Layers | New R@1 / R@10 | Old R@1 (sample) | New edits correct | Earlier edits correct | Largest update | \|δ\| | Arrives | On target |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 14–18 | 0.515 / 0.670 | 0.698 | 96% | – | 456 | 1,956 | 64% | 97% |
+| 2 | 14–18 | 0.512 / 0.660 | 0.693 | 96% | 94% | 456 | 1,962 | 64% | 98% |
+| 3 | 14–18 | 0.505 / 0.677 | 0.696 | 96% | 94% | 456 | 1,955 | 62% | 98% |
+| 4 | 14–18 | 0.484 / 0.679 | 0.686 | 97% | 93% | 468 | 1,993 | 64% | 98% |
+| 5 | 14–18 | 0.500 / 0.689 | 0.682 | 97% | 92% | 470 | 1,908 | 65% | 99% |
+| 6 | 14–18 | 0.475 / 0.663 | 0.674 | 96% | 91% | 449 | 1,868 | 62% | 99% |
+| 7 | 14–18 | 0.478 / 0.670 | 0.672 | 97% | 90% | 456 | 1,914 | 64% | 99% |
+| 8 | 14–18 | 0.465 / 0.663 | 0.671 | 96% | 89% | 463 | 1,894 | 62% | 99% |
+| 9 | 14–18 | 0.452 / 0.653 | 0.663 | 96% | 88% | 461 | 1,943 | 63% | 99% |
+| 10 | 14–18 | 0.448 / 0.648 | 0.650 | 97% | 86% | 470 | 1,896 | 64% | 99% |
+
+**Fixed 14–18, 300 / 1.75**: `dome_e8e8481_seq_t5large_10x100_L14-18_mom300_scale1.75`.
+
+| Round | Layers | New R@1 / R@10 | Old R@1 (sample) | New edits correct | Earlier edits correct | Largest update | \|δ\| | Arrives | On target |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 14–18 | 0.660 / 0.786 | 0.651 | 99% | – | 1,937 | 1,956 | 134% | 97% |
+| 2 | 14–18 | 0.365 / 0.507 | 0.516 | 96% | 61% | 3,783 | 2,455 | 124% | 96% |
+| 3 | 14–18 | 0.007 / 0.010 | 0.002 | 41% | 2% | 8,407 | 3,566 | 111% | 78% |
+| 4 | 14–18 | 0.000 / 0.000 | 0.000 | 0% | 0% | 44,747 | 4,789 | 106% | 12% |
+| 5 | 14–18 | 0.000 / 0.000 | 0.000 | 0% | 0% | 83,405 | 4,481 | 104% | 1% |
+| 6 | 14–18 | 0.000 / 0.000 | 0.000 | 0% | 0% | 128,022 | 4,156 | 95% | 0% |
+| 7 | 14–18 | 0.000 / 0.000 | 0.000 | 0% | 0% | 183,053 | 3,698 | 94% | 0% |
+| 8 | 14–18 | 0.000 / 0.000 | 0.000 | 0% | 0% | 252,356 | 3,139 | 90% | 0% |
+| 9 | 14–18 | 0.000 / 0.000 | 0.000 | 0% | 0% | 360,807 | 2,583 | 207% | 0% |
+| 10 | 14–18 | 0.000 / 0.000 | 0.000 | 0% | 0% | 490,672 | 2,017 | 513% | 0% |
+
+**Fixed 14–18, 400,000 / 1.0 (paper's Eq. 8)**: `dome_e8e8481_seq_t5large_10x100_L14-18_mom400000_scale1.0`.
+
+| Round | Layers | New R@1 / R@10 | Old R@1 (sample) | New edits correct | Earlier edits correct | Largest update | \|δ\| | Arrives | On target |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 14–18 | 0.000 / 0.019 | 0.695 | 2% | – | 34 | 1,956 | 6% | 97% |
+| 2 | 14–18 | 0.000 / 0.010 | 0.695 | 1% | 2% | 35 | 1,964 | 6% | 98% |
+| 3 | 14–18 | 0.000 / 0.010 | 0.696 | 2% | 1% | 34 | 1,979 | 6% | 98% |
+| 4 | 14–18 | 0.000 / 0.010 | 0.696 | 2% | 1% | 36 | 2,018 | 6% | 98% |
+| 5 | 14–18 | 0.000 / 0.018 | 0.695 | 2% | 2% | 34 | 1,918 | 6% | 99% |
+| 6 | 14–18 | 0.000 / 0.016 | 0.695 | 2% | 2% | 32 | 1,854 | 6% | 99% |
+| 7 | 14–18 | 0.000 / 0.015 | 0.695 | 1% | 2% | 41 | 1,961 | 6% | 98% |
+| 8 | 14–18 | 0.000 / 0.015 | 0.695 | 2% | 2% | 34 | 1,920 | 6% | 98% |
+| 9 | 14–18 | 0.000 / 0.014 | 0.695 | 1% | 2% | 35 | 1,970 | 6% | 98% |
+| 10 | 14–18 | 0.000 / 0.013 | 0.695 | 1% | 2% | 34 | 1,943 | 6% | 99% |
+
+**Fixed 0–18, 5,000 / 1.75**: `dome_e8e8481_seq_t5large_10x100_cfg_L0-18_mom5000`.
+
+| Round | Layers | New R@1 / R@10 | Old R@1 (sample) | New edits correct | Earlier edits correct | Largest update | \|δ\| | Arrives | On target |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 0–18 | 0.728 / 0.845 | 0.682 | 99% | – | 890 | 1,956 | 99% | 97% |
+| 2 | 0–18 | 0.665 / 0.813 | 0.650 | 100% | 95% | 980 | 2,099 | 101% | 97% |
+| 3 | 0–18 | 0.690 / 0.825 | 0.607 | 100% | 94% | 1,027 | 2,344 | 100% | 97% |
+| 4 | 0–18 | 0.610 / 0.760 | 0.528 | 100% | 90% | 1,056 | 2,580 | 98% | 95% |
+| 5 | 0–18 | 0.557 / 0.707 | 0.413 | 99% | 84% | 1,756 | 2,945 | 96% | 92% |
+| 6 | 0–18 | 0.426 / 0.576 | 0.229 | 95% | 68% | 6,041 | 3,487 | 92% | 79% |
+
+Singular solve in round 7; final scores are of round 6.

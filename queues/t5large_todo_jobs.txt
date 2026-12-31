@@ -58,3 +58,8 @@ dome_e8e8481_seq_t5large_cfg_blocks_B_to10000_round50_full  rescore_at dome_e8e8
 dome_e8e8481_seq_t5large_10x100_cfg_overlap_2_6_10_14  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 2 6 10 14
 dome_e8e8481_seq_t5large_10x100_cfg_overlap_3_7_11     seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 3 7 11
 dome_e8e8481_seq_t5large_10x100_cfg_blocks_B_reversed  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 12 7 2
+#   (2026-12-31, by request) seeds 1 and 2 of B and fixed 14-18 at lambda 7000, update_scale 1.75
+dome_e8e8481_seq_t5large_10x100_cfg_blocks_B_seed1  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 2 7 12 --seed 1
+dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.75_seed1  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-28h/queues/hp_L14-18_e8e8481_mom7000_scale1.75.json --seed 1
+dome_e8e8481_seq_t5large_10x100_cfg_blocks_B_seed2  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-27g/queues/hp_blocks5_e8e8481cfg.json --layer_starts 2 7 12 --seed 2
+dome_e8e8481_seq_t5large_10x100_L14-18_mom7000_scale1.75_seed2  seq_new /home/ubuntu/projects/GR/model_editing/runs/code_todo_2026-12-28h/queues/hp_L14-18_e8e8481_mom7000_scale1.75.json --seed 2
